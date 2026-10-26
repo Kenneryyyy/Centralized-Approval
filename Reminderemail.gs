@@ -13,38 +13,16 @@
  *                                                   approver who has pending items
  *    createDailyReminderTrigger() / createWeeklyReminderTrigger()
  *    deleteReminderTriggers()
- *
- *  aprEmail DAILY DIGEST (bound accounts)
- *    bindReminderRecipient(sessionToken)  -> called by the web app after every
- *                                            sign-in / "Switch Google Account";
- *                                            binds that account as an aprEmail
- *    runAprEmailDigest()                  -> trigger target: emails each bound
- *                                            aprEmail its Pending items, sent
- *                                            from APR_DIGEST_CONFIG.SENDER_EMAIL
- *    createDailyAprEmailDigestTrigger()   -> run ONCE from the editor while
- *                                            signed in as the sender account
- *    listAprEmailRecipients() / unbindAprEmailRecipient(email)
  * ============================================================================
  */
 
 const REMINDER_CONFIG = {
-  SUBJECT_PREFIX: '[Reminder] Pending Requests Summary',
+  SUBJECT_PREFIX: '[Reminder] Pending Requests | ',
   SENDER_NAME: 'Approval Dashboard',
   SENDER_EMAIL: 'Approval-noreply@ravago.com.ph',  // must be a verified "Send mail as" alias of the account that owns the trigger
   TIMEZONE: 'Asia/Manila',
   MAX_ROWS_IN_EMAIL: 50,          // keeps the email light; remainder is summarized
   TRIGGER_HOUR: 8                 // 8 AM in TIMEZONE
-};
-
-const APR_DIGEST_CONFIG = {
-  // Sender for the aprEmail daily digest. GmailApp can only send "from" this
-  // address when the trigger owner IS this account, or has it as a verified
-  // Gmail "Send mail as" alias — see createDailyAprEmailDigestTrigger().
-  SENDER_EMAIL: 'it.testing@asianshipping.com',
-  // One Script Property per bound account: key = prefix + email, value = ISO
-  // time it was last bound. Per-key storage avoids the 9KB single-value limit
-  // and needs no lock (each sign-in only ever writes its own key).
-  PROPERTY_PREFIX: 'aprDigest:'
 };
 
 // ---------------------------------------------------------------------------
@@ -113,11 +91,9 @@ function lookupApproverName_(email) {
  * @param {string} recipientEmail
  * @param {Object[]} [preFetchedPending] Optional: the full pending list, so a
  *        batch run doesn't re-query AppSheet for every approver.
- * @param {string} [senderEmail] Optional "from" address; defaults to
- *        REMINDER_CONFIG.SENDER_EMAIL.
  * @return {{sent:boolean, count:number, reason?:string}}
  */
-function sendScheduledReminderEmail(recipientEmail, preFetchedPending, senderEmail) {
+function sendScheduledReminderEmail(recipientEmail, preFetchedPending) {
   if (!recipientEmail) throw new Error('recipientEmail is required.');
 
   const allPending = preFetchedPending || fetchAllPendingRows_();
@@ -136,16 +112,15 @@ function sendScheduledReminderEmail(recipientEmail, preFetchedPending, senderEma
     htmlBody: html,
     name: REMINDER_CONFIG.SENDER_NAME
   };
-  const fromAddress = senderEmail || REMINDER_CONFIG.SENDER_EMAIL;
-  if (canSendAs_(fromAddress)) {
-    mailOptions.from = fromAddress;
+  if (canSendAs_(REMINDER_CONFIG.SENDER_EMAIL)) {
+    mailOptions.from = REMINDER_CONFIG.SENDER_EMAIL;
   } else {
-    Logger.log('WARNING: "%s" is not this account or one of its Send-mail-as aliases — sending from %s instead.', fromAddress, Session.getEffectiveUser().getEmail());
+    Logger.log('WARNING: "%s" is not a Send-mail-as alias of this account — sending from the default address instead.', REMINDER_CONFIG.SENDER_EMAIL);
   }
 
   GmailApp.sendEmail(
     recipientEmail,
-    REMINDER_CONFIG.SUBJECT_PREFIX + ' (' + rows.length + ')',
+    REMINDER_CONFIG.SUBJECT_PREFIX +  Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'd MMM yyyy') ,
     plain,              // plain-text fallback for clients that block HTML
     mailOptions
   );
@@ -176,82 +151,6 @@ function runScheduledReminders() {
       Logger.log('Reminder -> %s: %s', email, JSON.stringify(res));
     } catch (err) {
       Logger.log('Reminder FAILED for %s (continuing): %s', email, err.message);
-    }
-  });
-}
-
-// ---------------------------------------------------------------------------
-// aprEmail BINDING + DAILY DIGEST
-// ---------------------------------------------------------------------------
-
-/**
- * Called by the web app right after any successful sign-in, including
- * "Switch Google Account". Binds the authenticated Google account (aprEmail)
- * so runAprEmailDigest() emails it its Pending items every day. Accounts stay
- * bound across sign-outs; use unbindAprEmailRecipient() to remove one.
- */
-function bindReminderRecipient(sessionToken) {
-  const auth = resolveAuth_(sessionToken);
-  if (!auth.authorized) throw new Error(auth.reason || 'Unauthorized');
-
-  const aprEmail = auth.email.trim().toLowerCase();
-  PropertiesService.getScriptProperties()
-    .setProperty(APR_DIGEST_CONFIG.PROPERTY_PREFIX + aprEmail, new Date().toISOString());
-
-  return {
-    aprEmail: aprEmail,
-    sender: APR_DIGEST_CONFIG.SENDER_EMAIL,
-    hour: REMINDER_CONFIG.TRIGGER_HOUR,
-    timezone: REMINDER_CONFIG.TIMEZONE
-  };
-}
-
-/** Every bound aprEmail, lowercase. */
-function listAprEmailRecipients() {
-  const props = PropertiesService.getScriptProperties().getProperties();
-  const prefix = APR_DIGEST_CONFIG.PROPERTY_PREFIX;
-  return Object.keys(props)
-    .filter(function (k) { return k.indexOf(prefix) === 0; })
-    .map(function (k) { return k.substring(prefix.length); })
-    .filter(function (e) { return !!e; })
-    .sort();
-}
-
-/** Run manually to stop the daily digest for one account. */
-function unbindAprEmailRecipient(email) {
-  if (!email) throw new Error('email is required.');
-  PropertiesService.getScriptProperties()
-    .deleteProperty(APR_DIGEST_CONFIG.PROPERTY_PREFIX + email.trim().toLowerCase());
-}
-
-/**
- * Trigger target. Reads the Pending rows ONCE (the same CentralizedApproval
- * data the Table View shows), then sends each bound aprEmail one consolidated
- * email of its own Pending items from APR_DIGEST_CONFIG.SENDER_EMAIL.
- * Accounts with nothing pending get no email; accounts no longer in the
- * managers table are skipped. One failing recipient never stops the others.
- */
-function runAprEmailDigest() {
-  const recipients = listAprEmailRecipients();
-  if (!recipients.length) {
-    Logger.log('aprEmail digest: no bound accounts yet — nothing to send.');
-    return;
-  }
-
-  const allPending = fetchAllPendingRows_();
-  Logger.log('aprEmail digest: %s pending request(s), %s bound account(s).', allPending.length, recipients.length);
-  if (!allPending.length) return;
-
-  recipients.forEach(function (email) {
-    try {
-      if (!isUserAuthorized(email)) {
-        Logger.log('aprEmail digest: %s is no longer in managers — skipped.', email);
-        return;
-      }
-      const res = sendScheduledReminderEmail(email, allPending, APR_DIGEST_CONFIG.SENDER_EMAIL);
-      Logger.log('aprEmail digest -> %s: %s', email, JSON.stringify(res));
-    } catch (err) {
-      Logger.log('aprEmail digest FAILED for %s (continuing): %s', email, err.message);
     }
   });
 }
@@ -333,6 +232,14 @@ function formatCreatedAtForEmail_(value) {
   return Utilities.formatDate(d, REMINDER_CONFIG.TIMEZONE, 'yyyy-MM-dd HH:mm');
 }
 
+/** Long date, e.g. "October 13, 2026, 3:18 PM". */
+function formatCreatedAtLong_(value) {
+  if (!value) return '&mdash;';
+  const d = new Date(value);
+  if (isNaN(d.getTime())) return reminderEscape_(String(value));
+  return Utilities.formatDate(d, REMINDER_CONFIG.TIMEZONE, 'MMMM d, yyyy, h:mm a');
+}
+
 function reminderEscape_(str) {
   return String(str === null || str === undefined ? '' : str)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -380,7 +287,7 @@ function buildRequestCardHtml_(r) {
       (detailsHtml
         ? '<tr><td colspan="2" style="padding:12px 16px 16px;font-family:' + FONT + ';">' +
             '<p style="' + label + '">Details</p>' +
-            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f9fafb;border:1px solid #e6e7eb;border-left:4px solid #2f5cf0;border-radius:6px;border-collapse:separate;">' +
+            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f9fafb;border:1px solid #e6e7eb;border-left:4px solid #FFCC00;border-radius:6px;border-collapse:separate;">' +
               '<tr><td style="padding:8px 14px;">' + detailsHtml + '</td></tr>' +
             '</table>' +
           '</td></tr>'
@@ -390,6 +297,66 @@ function buildRequestCardHtml_(r) {
   '</td></tr>';
 }
 
+/**
+ * Summary table: one row per request. Metadata only (no DetailsJSON, no Reason).
+ * Email-safe: nested tables, inline CSS, bgcolor attributes, no flex/grid.
+ */
+function buildRequestsTableHtml_(rows) {
+  const FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
+  const th = 'padding:10px 10px;font-family:' + FONT + ';font-size:12px;line-height:1.3;font-weight:700;color:#6b7079;text-transform:uppercase;letter-spacing:0.04em;text-align:left;border-bottom:2px solid #e6e7eb;';
+  const td = 'padding:12px 10px;font-family:' + FONT + ';font-size:13px;line-height:1.4;color:#14161a;vertical-align:top;border-bottom:1px solid #e6e7eb;word-break:break-word;overflow-wrap:anywhere;';
+
+  const body = rows.map(function (r, i) {
+    const bg = i % 2 === 0 ? '#ffffff' : '#f9fafb';
+    const status = (r.Status || 'Pending').toString();
+
+    return '<tr class="row" bgcolor="' + bg + '" style="background:' + bg + ';">' +
+      '<td style="' + td + '">' +
+        '<span class="mlabel" style="display:none;">Request ID</span><span class="rid" style="font-family:Consolas,Menlo,monospace;font-weight:700;">' + reminderEscape_(r.RequestID) + '</span>' +
+        '<br><span style="font-size:12px;color:#6b7079;">' + reminderEscape_(getAppSourceLabel_(r.AppSource)) + '</span>' +
+      '</td>' +
+      '<td style="' + td + '"><span class="mlabel" style="display:none;">Requester</span>' + reminderEscape_(r.RequesterName || '') + '</td>' +
+      '<td style="' + td + '"><span class="mlabel" style="display:none;">Request Date</span>' + formatCreatedAtLong_(r.CreatedAt) + '</td>' +
+      '<td style="' + td + '">' +
+        '<span class="mlabel" style="display:none;">Status</span><span class="pill" style="display:inline-block;white-space:nowrap;background:#fef3c7;color:#b45309;font-size:12px;font-weight:700;padding:3px 10px;border-radius:999px;">' + reminderEscape_(status) + '</span>' +
+      '</td>' +
+    '</tr>';
+  }).join('');
+
+  return '<tr><td class="px" style="padding:0 24px 16px;">' +
+    '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="tbl" style="width:100%;table-layout:fixed;border:1px solid #e6e7eb;border-collapse:collapse;">' +
+      '<tr class="thead" bgcolor="#f4f5f7" style="background:#f4f5f7;">' +
+        '<th class="c1" align="left" width="27%" style="' + th + 'width:27%;">Request ID</th>' +
+        '<th class="c2" align="left" width="26%" style="' + th + 'width:26%;">Requester</th>' +
+        '<th class="c3" align="left" width="23%" style="' + th + 'width:23%;">Request Date</th>' +
+        '<th class="c4" align="left" width="24%" style="' + th + 'width:24%;">Status</th>' +
+      '</tr>' +
+      body +
+    '</table>' +
+  '</td></tr>' +
+  '<tr><td class="px" align="center" style="padding:4px 24px 12px;font-family:' + FONT + ';font-size:15px;line-height:1.5;color:#14161a;text-align:center;">' +
+    'You may take action on this request by clicking this link' +
+  '</td></tr>';
+}
+
+const APP_SOURCE_LABELS = {
+  'JOB':   'Job Order',
+  'OSR':   'Office Supplies',
+  'AR':    'Asset Request',
+  'PRF':   'Personnel Request',
+  'LEAVE': 'Leave Request',
+  'TRAF':  'TRAF Request',
+  'OBOT':  'Official Business / Overtime',
+  'XCLB':  'Exit Clearance',
+  'XCSB':  'Exit Clearance'
+};
+
+/** Full application title for an AppSource code; falls back to the raw value. */
+function getAppSourceLabel_(source) {
+  const key = (source || '').toString().trim().toUpperCase();
+  return APP_SOURCE_LABELS[key] || (source || '').toString().trim() || 'General';
+}
+
 function buildReminderHtml_(rows, recipientName) {
   const shown = rows.slice(0, REMINDER_CONFIG.MAX_ROWS_IN_EMAIL);
   const hidden = rows.length - shown.length;
@@ -397,17 +364,39 @@ function buildReminderHtml_(rows, recipientName) {
   let dashboardUrl = '';
   try { dashboardUrl = ScriptApp.getService().getUrl(); } catch (err) { /* not deployed yet */ }
 
-  const cards = shown.map(buildRequestCardHtml_).join('');
+  const cards = buildRequestsTableHtml_(shown);
   const greeting = recipientName ? 'Hi ' + reminderEscape_(recipientName) + ',' : 'Hello,';
   const timestamp = Utilities.formatDate(new Date(), REMINDER_CONFIG.TIMEZONE, 'yyyy-MM-dd HH:mm');
 
   return '' +
   '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
+  '<meta name="color-scheme" content="light dark"><meta name="supported-color-schemes" content="light dark">' +
   '<style>' +
+    ':root{color-scheme:light dark;supported-color-schemes:light dark;}' +
+    '.banner-text{color:#000001 !important;-webkit-text-fill-color:#000001 !important;}' +
+    '@media (prefers-color-scheme: dark){' +
+      '.banner-bg{background-color:#FFCC00 !important;}' +
+      '.banner-text{color:#000001 !important;-webkit-text-fill-color:#000001 !important;}' +
+      '.cta-btn{background:#FFFFFF !important;border-color:#FFFFFF !important;}' +
+      '.cta-link{background:#FFFFFF !important;color:#000000 !important;}' +
+      '.cta-link span{color:#000000 !important;-webkit-text-fill-color:#000000 !important;}' +
+    '}' +
+    '[data-ogsc] .banner-text{color:#000001 !important;}' +
+    '[data-ogsb] .banner-bg{background-color:#FFCC00 !important;}' +
+    '[data-ogsc] .cta-link span{color:#000000 !important;}' +
+    '[data-ogsb] .cta-btn,[data-ogsb] .cta-link{background-color:#FFFFFF !important;}' +
     '@media only screen and (max-width:600px){' +
       '.px{padding-left:12px !important;padding-right:12px !important;}' +
       '.stack{display:block !important;width:100% !important;box-sizing:border-box !important;}' +
       '.outer{padding:12px 0 !important;}' +
+      '.tbl td,.tbl th{padding:8px 5px !important;font-size:12px !important;word-break:normal !important;overflow-wrap:normal !important;}' +
+      '.tbl th{font-size:10px !important;letter-spacing:0 !important;}' +
+      '.tbl .c1{width:31% !important;}' +
+      '.tbl .c2{width:25% !important;}' +
+      '.tbl .c3{width:23% !important;}' +
+      '.tbl .c4{width:21% !important;}' +
+      '.tbl .rid{font-size:11px !important;word-break:break-all !important;}' +
+      '.tbl .pill{font-size:10.5px !important;padding:2px 5px !important;}' +
     '}' +
   '</style></head>' +
   '<body style="margin:0;padding:0;background:#f4f5f7;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Helvetica,Arial,sans-serif;">' +
@@ -416,16 +405,16 @@ function buildReminderHtml_(rows, recipientName) {
     '<table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:640px;background:#ffffff;border:1px solid #e6e7eb;border-radius:10px;border-collapse:separate;">' +
 
       // ---- Banner ----
-      '<tr><td class="px" bgcolor="#2f5cf0" style="background:#2f5cf0;padding:22px 24px;border-radius:10px 10px 0 0;">' +
-        '<div style="font-size:14px;font-weight:700;letter-spacing:0.06em;color:#dbe4ff;text-transform:uppercase;">&#9200; Scheduled Reminder &middot; Automated</div>' +
-        '<div style="font-size:24px;line-height:1.3;font-weight:700;color:#ffffff;margin-top:6px;">Pending Requests Summary</div>' +
+      '<tr><td class="px banner-bg" bgcolor="#FFCC00" style="background-color:#FFCC00;background-image:linear-gradient(#FFCC00,#FFCC00);padding:22px 24px;border-radius:10px 10px 0 0;">' +
+        '<div class="banner-text" style="font-size:14px;font-weight:700;letter-spacing:0.06em;color:#000001;-webkit-text-fill-color:#000001;text-transform:uppercase;"><span style="color:#000001;">Scheduled Reminder</span></div>' +
+        '<div class="banner-text" style="font-size:24px;line-height:1.3;font-weight:700;color:#000001;-webkit-text-fill-color:#000001;margin-top:6px;"><span style="color:#000001;">Pending Requests Summary</span></div>' +
       '</td></tr>' +
 
       // ---- Intro ----
       '<tr><td class="px" style="padding:24px 24px 16px;font-size:16px;line-height:1.6;color:#14161a;">' +
         '<p style="margin:0 0 10px;">' + greeting + '</p>' +
         '<p style="margin:0;">This is an <b>automated scheduled reminder</b>. You currently have ' +
-          '<b style="color:#d97706;">' + rows.length + ' pending request' + (rows.length === 1 ? '' : 's') + '</b> awaiting your decision (oldest first).</p>' +
+          '<b style="color:#d97706;">' + rows.length + ' pending request' + (rows.length === 1 ? '' : 's') + '</b> awaiting your decision.</p>' +
       '</td></tr>' +
 
       // ---- Request cards ----
@@ -437,14 +426,20 @@ function buildReminderHtml_(rows, recipientName) {
 
       // ---- CTA ----
       (dashboardUrl
-        ? '<tr><td class="px" align="left" style="padding:8px 24px 24px;">' +
-            '<a href="' + reminderEscape_(dashboardUrl) + '" style="display:inline-block;background:#2f5cf0;color:#ffffff;text-decoration:none;font-size:16px;font-weight:700;padding:14px 26px;border-radius:8px;">Open Approval Dashboard</a>' +
+        ? '<tr><td class="px" align="center" style="padding:8px 24px 24px;text-align:center;">' +
+            '<table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center" style="margin:0 auto;"><tr>' +
+              '<td class="cta-btn" align="center" bgcolor="#000000" style="background:#000000;border:2px solid #8a8d94;border-radius:8px;">' +
+                '<a class="cta-link" href="https://script.google.com/a/macros/ravago.com.ph/s/AKfycbz-tyx91gh2OwCV5PXU8M0WBPL7DlKKHPsOWgXtQFlJz6pPFxMrZC63D1vLqv96Zna9/exec" target="_blank" style="display:inline-block;padding:14px 26px;background:#000000;color:#FFFFFF;text-decoration:none;font-size:16px;font-weight:700;border-radius:8px;">' +
+                  '<span style="color:#FFFFFF;">Open Approval Dashboard</span>' +
+                '</a>' +
+              '</td>' +
+            '</tr></table>' +
           '</td></tr>'
         : '') +
 
       // ---- Footer ----
       '<tr><td class="px" style="padding:18px 24px 24px;font-size:14px;line-height:1.5;color:#6b7079;border-top:1px solid #e6e7eb;">' +
-        'Sent automatically on ' + timestamp + ' (' + reminderEscape_(REMINDER_CONFIG.TIMEZONE) + '). This is a scheduled reminder &mdash; please do not reply to this message.' +
+        'This is a scheduled reminder &mdash; please do not reply to this message.' +
       '</td></tr>' +
 
     '</table>' +
@@ -456,17 +451,14 @@ function buildReminderPlainText_(rows, recipientName) {
   const lines = [
     'SCHEDULED REMINDER (automated) - Pending Requests Summary',
     '',
-    (recipientName ? 'Hi ' + recipientName + ',' : 'Hello,'),
+    (recipientName ? 'Hi Mr./Ms.' + recipientName + ',' : 'Hello,'),
     'You have ' + rows.length + ' pending request(s) awaiting your decision:',
     ''
   ];
   rows.slice(0, REMINDER_CONFIG.MAX_ROWS_IN_EMAIL).forEach(function (r) {
-    const details = parseDetailsSafe_(r.DetailsJSON)
-      .map(function (p) { return p.k + ': ' + p.v; }).join('; ');
-    lines.push('- ' + r.RequestID + ' | ' + r.AppSource + ' | ' + r.RequesterName + ' | ' +
-      formatCreatedAtForEmail_(r.CreatedAt).replace(/&mdash;/g, '-') +
-      (r.Description ? ' | Reason: ' + r.Description : '') +
-      (details ? ' | ' + details : ''));
+    lines.push('- ' + r.RequestID + ' (' + getAppSourceLabel_(r.AppSource) + ') | ' + r.RequesterName + ' | ' +
+      formatCreatedAtLong_(r.CreatedAt).replace(/&mdash;/g, '-') +
+      ' | ' + (r.Status || 'Pending'));
   });
   return lines.join('\n');
 }
@@ -475,36 +467,10 @@ function buildReminderPlainText_(rows, recipientName) {
 // TRIGGER SETUP — run ONE of these manually, ONCE, from the editor (▶)
 // ---------------------------------------------------------------------------
 
-const REMINDER_TRIGGER_HANDLERS = ['runScheduledReminders', 'runAprEmailDigest'];
-
-/** Removes BOTH reminder styles so only one daily email job ever exists. */
 function deleteReminderTriggers() {
   ScriptApp.getProjectTriggers().forEach(function (t) {
-    if (REMINDER_TRIGGER_HANDLERS.indexOf(t.getHandlerFunction()) !== -1) ScriptApp.deleteTrigger(t);
+    if (t.getHandlerFunction() === 'runScheduledReminders') ScriptApp.deleteTrigger(t);
   });
-}
-
-/**
- * Every day at TRIGGER_HOUR (default 8 AM Manila): Pending digest to each
- * bound aprEmail. Replaces any runScheduledReminders trigger.
- *
- * Run this ONCE from the editor while signed in as
- * APR_DIGEST_CONFIG.SENDER_EMAIL (it.testing@asianshipping.com), so the
- * trigger — and therefore the email — runs as that account. If you run it as
- * another account, that account must have it.testing@asianshipping.com as a
- * verified Gmail "Send mail as" alias, otherwise mail goes out from the
- * trigger owner's own address (a warning is logged).
- */
-function createDailyAprEmailDigestTrigger() {
-  deleteReminderTriggers();
-  ScriptApp.newTrigger('runAprEmailDigest')
-    .timeBased()
-    .everyDays(1)
-    .atHour(REMINDER_CONFIG.TRIGGER_HOUR)
-    .inTimezone(REMINDER_CONFIG.TIMEZONE)
-    .create();
-  Logger.log('Daily aprEmail digest trigger created (owner: %s, can send as %s: %s).',
-    Session.getEffectiveUser().getEmail(), APR_DIGEST_CONFIG.SENDER_EMAIL, canSendAs_(APR_DIGEST_CONFIG.SENDER_EMAIL));
 }
 
 /** Every day at TRIGGER_HOUR (default 8 AM Manila). */
@@ -538,12 +504,6 @@ function createWeeklyReminderTrigger() {
 /** Replace with your own address, then ▶ run. Sends only if you have pending items. */
 function testSendScheduledReminderEmail() {
   Logger.log(JSON.stringify(sendScheduledReminderEmail('kennery.villacaol@ravago.com.ph')));
-}
-
-/** Sends today's digest right now (same as the trigger) — check the log for results. */
-function testRunAprEmailDigest() {
-  Logger.log('Bound aprEmail accounts: ' + JSON.stringify(listAprEmailRecipients()));
-  runAprEmailDigest();
 }
 
 /** Verifies the JSON parser against good, empty, and malformed input — no email sent. */

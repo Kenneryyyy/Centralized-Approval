@@ -13,6 +13,8 @@
   // ==========================================================================
 
   const POLL_INTERVAL_MS = 30000;
+  const SPLASH_MIN_MS = 600;               // minimum time the "Checking your session…" splash stays visible
+  const SPLASH_STARTED_AT = Date.now();    // measured from script start, so slow page loads don't add extra wait
   const MOBILE_BREAKPOINT = 860;
   const SIGN_OFF_APP_SOURCES = ['XCLB'];
   const XC_LABEL_APP_SOURCES = ['XCLB', 'XCSB'];
@@ -58,16 +60,12 @@
     fileInputEl: null,
     fileInputTargetUid: null,
 
-    // 'inbox' (sidebar + detail) or 'table' (all records, Pending flagged).
-    activeView: 'inbox',
-    tableStatusFilter: 'All',
-
-    // Access token from the "Switch Google Account" chooser, revoked on sign-out.
-    oauthAccessToken: null,
-    oauthTokenClient: null
+    // Durable-submit queue: decisions waiting to be sent / currently in flight.
+    decisionQueue: [],       // [{ request, action, comment, attachmentData }]
+    decisionInFlight: 0,     // number of decisions sent but not yet acknowledged
+    decisionFlushTimer: null,
+    savingBadgeEl: null
   };
-
-  const VIEW_STORAGE_KEY = 'approvalDashboard.view';
 
   const el = {
     authGate: document.getElementById('auth-gate'),
@@ -100,17 +98,7 @@
     profileMenu: document.getElementById('profile-menu'),
     profileMenuName: document.getElementById('profile-menu-name'),
     profileMenuEmail: document.getElementById('profile-menu-email'),
-    profileMenuDigest: document.getElementById('profile-menu-digest'),
     switchAccountBtn: document.getElementById('switch-account-btn'),
-    menuSignOutBtn: document.getElementById('menu-signout-btn'),
-    logoutBtn: document.getElementById('logout-btn'),
-
-    viewSwitch: document.getElementById('view-switch'),
-    tableView: document.getElementById('table-view'),
-    tableBody: document.getElementById('table-body'),
-    tableEmpty: document.getElementById('table-empty'),
-    tableFilter: document.getElementById('table-filter'),
-    tableSummary: document.getElementById('table-summary'),
 
     sidebarCount: document.getElementById('sidebar-count'),
     filterPills: document.getElementById('filter-pills'),
@@ -140,8 +128,6 @@
     createHiddenFileInput();
     bindGlobalEvents();
     bindLinksPopover();
-    bindProfileMenu();
-    bindViewSwitch();
     renderSidebarSkeleton();
     checkSession();
   }
@@ -178,11 +164,26 @@
     state.fileInputEl = input;
   }
 
-  function checkSession() {
+    function checkSession() {
     resetAuthGate('Checking your session…');
+
+    // Fast path: doGet() already verified this user and embedded the result in the page.
+    // One-shot, so "Try again" and sign-out still do a real server check.
+    if (window.__BOOT_AUTH__ && window.__BOOT_AUTH__.authorized) {
+      const boot = window.__BOOT_AUTH__;
+      window.__BOOT_AUTH__ = null;
+      onAuthResolved(boot);
+      return;
+    }
+    const watchdog = setTimeout(function () {
+      onAuthResolved({ authorized: false, reason: 'Sign-in is taking too long. Please try again.' });
+    }, 15000);
     google.script.run
-      .withSuccessHandler(onAuthResolved)
-      .withFailureHandler(function (err) { onAuthResolved({ authorized: false, reason: err.message || String(err) }); })
+      .withSuccessHandler(function (a) { clearTimeout(watchdog); onAuthResolved(a); })
+      .withFailureHandler(function (err) {
+        clearTimeout(watchdog);
+        onAuthResolved({ authorized: false, reason: err.message || String(err) });
+      })
       .getUserAuthStatus();
   }
 
@@ -207,144 +208,59 @@
     state.sessionToken = auth.sessionToken || null;
     renderProfile(auth);
 
-    el.authGate.classList.add('hidden');
-    el.appShell.classList.remove('hidden');
-    setView(readSavedView());
-
-    bindDailyDigest();
+    // Start loading immediately; only the REVEAL waits for the splash minimum.
     loadQuickLinks();
     loadApprovalData({ initial: true, forceRefresh: true });
     startPolling();
+    revealApp_();
+  }
+
+  function revealApp_() {
+    const wait = Math.max(0, SPLASH_MIN_MS - (Date.now() - SPLASH_STARTED_AT));
+    setTimeout(function () {
+      el.authGate.classList.add('leaving');            // fade out
+      setTimeout(function () {
+        el.authGate.classList.add('hidden');
+        el.authGate.classList.remove('leaving');
+        el.appShell.classList.remove('hidden');
+      }, 220);
+    }, wait);
   }
 
   // ==========================================================================
-  // SIGN-IN OPTIONS (Google Sign-In fallback)
+  // SIGN-IN OPTIONS — top-level navigation to Google
+  // (GIS can't run inside the Apps Script sandbox iframe → origin_mismatch)
   // ==========================================================================
-    function renderAuthOptions(opts) {
+  function getWebAppExecUrl_() {
+    const meta = document.getElementById('webapp-exec-url');
+    return meta ? meta.content : '';
+  }
+  function chooserUrl_() {
+    return 'https://accounts.google.com/AccountChooser?continue=' + encodeURIComponent(getWebAppExecUrl_());
+  }
+  function goTop_(url) { window.open(url, '_top'); }
+
+  function renderAuthOptions(opts) {
     opts = opts || {};
-    el.authSpinner.classList.add('hidden');
+    el.authSpinner.classList.add('hidden'); // fixes the endless spinner
     el.authSignInWrap.classList.remove('hidden');
     el.authSignInWrap.innerHTML = '';
 
-    const retryBtn = document.createElement('button');
-    retryBtn.type = 'button';
-    retryBtn.className = 'auth-retry-btn';
-    retryBtn.textContent = opts.mode === 'signedOut' ? 'Sign in again' : 'Try again';
-    retryBtn.addEventListener('click', function () { checkSession(); });
-    el.authSignInWrap.appendChild(retryBtn);
-
-    const clientId = el.authCard.dataset.clientId;
-    if (!clientId) return;
-
-    const altWrap = document.createElement('div');
-    altWrap.className = 'auth-alt-wrap';
-    const altLabel = document.createElement('p');
-    altLabel.className = 'auth-alt-label';
-    altLabel.textContent = 'or sign in with a different Google account';
-    altWrap.appendChild(altLabel);
-    const gisHost = document.createElement('div');
-    altWrap.appendChild(gisHost);
-    el.authSignInWrap.appendChild(altWrap);
-
-    waitForGoogleIdentity(function () {
-      if (!state.signInInitialized) {
-        google.accounts.id.initialize({
-          client_id: clientId,
-          callback: handleCredentialResponse,
-          auto_select: false,
-          cancel_on_tap_outside: true
-        });
-        state.signInInitialized = true;
-      }
-      google.accounts.id.renderButton(gisHost, {
-        theme: 'outline', size: 'large', shape: 'pill', text: 'signin_with', width: 250
-      });
-    });
-  }
-
-  function waitForGoogleIdentity(callback, attemptsLeft) {
-    attemptsLeft = attemptsLeft === undefined ? 25 : attemptsLeft;
-    if (window.google && window.google.accounts && window.google.accounts.id) { callback(); return; }
-    if (attemptsLeft <= 0) return;
-    setTimeout(function () { waitForGoogleIdentity(callback, attemptsLeft - 1); }, 200);
-  }
-
-  function handleCredentialResponse(response) {
-    resetAuthGate('Verifying your Google account…');
-    google.script.run
-      .withSuccessHandler(onAuthResolved)
-      .withFailureHandler(function (err) { onAuthResolved({ authorized: false, reason: err.message || String(err) }); })
-      .authenticateWithIdToken(response.credential);
-  }
-
-  function openGoogleSignInPopup(clientId) {
-    const redirectUri = getWebAppExecUrl_();
-    console.log('Using redirect_uri:', redirectUri);
-    const nonce = Utilities_generateNonce();
-    state.pendingOAuthNonce = nonce;
-
-    const params = new URLSearchParams({
-      client_id: clientId,
-      redirect_uri: redirectUri,
-      response_type: 'id_token',
-      scope: 'openid email profile',
-      nonce: nonce,
-      prompt: 'select_account'
-    });
-
-    const authUrl = 'https://accounts.google.com/o/oauth2/v2/auth?' + params.toString();
-    const popup = window.open(authUrl, 'googleSignIn', 'width=480,height=640');
-
-    if (!popup) {
-      showToast('error', 'Popup was blocked — please allow popups for this site and try again.');
-      return;
+    function addBtn(cls, label, onClick) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = cls;
+      b.textContent = label;
+      b.addEventListener('click', onClick);
+      el.authSignInWrap.appendChild(b);
     }
 
-    const pollTimer = setInterval(function () {
-      if (popup.closed) {
-        clearInterval(pollTimer);
-        return;
-      }
-      try {
-        // Once Google redirects the popup back to our own /exec URL, its
-        // location becomes readable (same-origin) and carries the id_token
-        // in the URL fragment.
-        const url = popup.location.href;
-        if (url.indexOf(redirectUri) === 0 && url.indexOf('#') !== -1) {
-          const fragment = new URLSearchParams(url.split('#')[1]);
-          const idToken = fragment.get('id_token');
-          clearInterval(pollTimer);
-          popup.close();
-          if (idToken) {
-            handleCredentialResponse({ credential: idToken });
-          } else {
-            showToast('error', 'Sign-in was cancelled or failed.');
-          }
-        }
-      } catch (e) {
-        // Cross-origin while still on accounts.google.com — expected, keep polling.
-      }
-    }, 400);
-  }
-
-  function getWebAppExecUrl_() {
-    // window.top.location isn't readable cross-origin from inside the
-    // sandboxed iframe, so the exec URL is injected server-side instead —
-    // see the hidden #webapp-exec-url meta tag added in Index.html.
-    const meta = document.getElementById('webapp-exec-url');
-    return meta ? meta.content : window.location.href.split('?')[0];
-  }
-
-  function Utilities_generateNonce() {
-    return 'n' + Date.now() + Math.random().toString(36).slice(2);
-  }
-
-  function handleCredentialResponse(response) {
-    resetAuthGate('Verifying your Google account…');
-    google.script.run
-      .withSuccessHandler(onAuthResolved)
-      .withFailureHandler(function (err) { onAuthResolved({ authorized: false, reason: err.message || String(err) }); })
-      .authenticateWithIdToken(response.credential);
+    if (opts.mode === 'error') {
+      addBtn('auth-retry-btn', 'Try again', checkSession);
+      addBtn('auth-link-btn', 'Use a different Google account', function () { goTop_(chooserUrl_()); });
+    } else {
+      addBtn('auth-retry-btn', 'Sign in with Google', function () { goTop_(chooserUrl_()); });
+    }
   }
 
   // ==========================================================================
@@ -406,16 +322,15 @@
     state.requests = merged;
     buildFilterPills();
     applyFilters();
-    renderTableView();
 
     if (!opts.initial && isNewData) {
       showToast('info', 'New requests have arrived');
       state.notifBadgeSuppressed = false;
-      checkNotifications();
+      renderNotifications(notificationsFromState());
     } else if (!state.notifBadgeSuppressed) {
       recomputeNotifBadgeFromState();
     }
-    if (opts.initial) checkNotifications();
+    if (opts.initial) renderNotifications(notificationsFromState());
 
     if (state.selectedUid) {
       const stillExists = state.requests.find(function (r) { return r.uid === state.selectedUid; });
@@ -507,7 +422,7 @@
           '</div>' +
           '<div class="req-card-title">' + escapeHtml(r.Title) + '</div>' +
           '<div class="req-card-sub">' +
-            '<span class="req-card-meta">' + escapeHtml(moduleLabelFor(r.AppSource)) + ' • ' + escapeHtml(r.RequesterName) + '</span>' +
+            '<span class="req-card-meta">' + escapeHtml(cardMetaText(r)) + '</span>' +
             '<span class="req-card-time">' + relativeTime(r.CreatedAt) + '</span>' +
           '</div>' +
         '</div>';
@@ -731,12 +646,29 @@
       '</div>';
     }
 
-    const rows = details.map(function (d, i) {
+    const requesterRows = isXcSource ? [] : [
+      row('Requester', escapeHtml(r.RequesterName || '—')),
+      row('Email', escapeHtml(r.RequesterEmail || '—')),
+      row('Company', escapeHtml(r.company || '—')),
+      row('Department', escapeHtml(r.dept || '—')),
+      row('Section', escapeHtml(r.section || '—'))
+    ];
+
+    const rows = requesterRows.concat(details.map(function (d, i) {
       const isFirstPrimary = isXcSource && i === 0;
       return row(d.k, escapeHtml(d.v || '—'), isFirstPrimary ? 'is-primary' : '');
-    });
+    }));
 
     rows.push(row('Reason', escapeHtml(r.Description || 'No reason provided.'), 'is-multiline'));
+
+    // Attachments comes last, and only when there is a file to show.
+    if (r.attachment || hasPendingAttachment(r.uid)) {
+      rows.push(row(
+        'Attachments',
+        '<div class="attachment-list" id="attachment-list-mobile">' + buildAttachmentRowsHtml(r) + '</div>',
+        'attach-row-mobile' + (isXclb(r) ? ' always' : '')
+      ));
+    }
 
     return (
       '<div class="info-card surface-card summary-card">' +
@@ -781,10 +713,14 @@
   // ---------------------------------------------------------------------
   
   function renderRequesterCard(r) {
-    const appSourceUpper = (r.AppSource || '').toString().trim().toUpperCase();
-    const isXc = XC_LABEL_APP_SOURCES.indexOf(appSourceUpper) !== -1;
+    const requesterCard = el.requesterBody.closest('.info-card');
+    const src = (r.AppSource || '').toString().trim().toUpperCase();
+    const showRequesterCard = src === 'XCLB' || src === 'XCSB';
+    if (requesterCard) requesterCard.classList.toggle('hidden', !showRequesterCard);
+    if (!showRequesterCard) { el.requesterBody.innerHTML = ''; return; }
+
     const titleEl = document.getElementById('requester-card-title');
-    if (titleEl) titleEl.textContent = isXc ? 'Requester Information' : 'Requester Information';
+    if (titleEl) titleEl.textContent = 'Requester Information';
 
     el.requesterBody.innerHTML =
       '<div class="requester-row">' +
@@ -817,7 +753,7 @@
       current.appendChild(img);
       requestAnimationFrame(function () { img.classList.add('loaded'); });
     };
-    img.onerror = function () {};
+    img.onerror = function () { console.warn('[photo] Image data failed to decode.'); };
     img.src = url;
   }
 
@@ -841,8 +777,11 @@
   
   function loadEmployeePhoto(r) {
     const details = parseDetailsJson(r.DetailsJSON);
-    const employeeNo = findDetailValue(details, 'employee no.') || findDetailValue(details, 'employee no');
-    if (!employeeNo) return;
+    const employeeNo = (findDetailValueLoose(details, ['employee no', 'employee number', 'emp no', 'emp number', 'employee id', 'emp id']) || '').trim();
+    if (!employeeNo) {
+      console.warn('[photo] No employee-number key found in DetailsJSON. Keys present:', details.map(function (d) { return d.k; }));
+      return;
+    }
 
     const photoEl = document.getElementById('employee-photo');
     if (!photoEl) return;
@@ -853,11 +792,11 @@
 
     google.script.run
       .withSuccessHandler(function (url) {
-        if (!url) return;
+        if (!url) { console.warn('[photo] Server returned no image for Emp No "' + employeeNo + '". Check Executions log in Apps Script.'); return; }
         state.employeePhotoCache[cacheKey] = url;
         applyPhotoToElement_('employee-photo', url, r.uid, 'summary-photo-img');
       })
-      .withFailureHandler(function () {})
+      .withFailureHandler(function (err) { console.warn('[photo] Lookup failed:', (err && err.message) || err); })
       .getEmployeeImageUrl(employeeNo, state.sessionToken);
   }
 
@@ -1094,7 +1033,7 @@
             '<div class="attachment-row-name">' + escapeHtml(attachmentFileName(r.attachment)) + '</div>' +
             '<div class="attachment-row-sub">Submitted with request</div>' +
           '</div>' +
-          '<span class="attachment-row-menu">' + dotsIconSvg() + '</span>' +
+         // '<span class="attachment-row-menu">' + dotsIconSvg() + '</span>' +
         '</a>'
       );
     }
@@ -1107,7 +1046,7 @@
             '<div class="attachment-row-name">' + escapeHtml(f.name) + '</div>' +
             '<div class="attachment-row-sub">Ready to upload with your decision</div>' +
           '</div>' +
-          '<button type="button" class="attachment-row-menu" data-remove-pending-attachment aria-label="Remove attachment">' + closeIconSvgSmall() + '</button>' +
+         // '<button type="button" class="attachment-row-menu" data-remove-pending-attachment aria-label="Remove attachment">' + closeIconSvgSmall() + '</button>' +
         '</div>'
       );
     }
@@ -1129,7 +1068,13 @@
   function refreshAttachmentDisplays(r) {
     const ov = document.getElementById('attachment-list-overview');
     if (ov) ov.innerHTML = buildAttachmentRowsHtml(r);
-    const full = document.getElementById('attachment-list-full');
+      const mob = document.getElementById('attachment-list-mobile');
+    if (mob) mob.innerHTML = buildAttachmentRowsHtml(r);
+    const summaryPanel = document.querySelector('[data-tab-panel="overview"]');
+    if (summaryPanel && (!!mob !== !!(r.attachment || hasPendingAttachment(r.uid)))) {
+      summaryPanel.innerHTML = overviewPanelHtml(r);
+    }
+      const full = document.getElementById('attachment-list-full');
     if (full) full.innerHTML = buildAttachmentRowsHtml(r);
 
     Array.from(document.querySelectorAll('[data-remove-pending-attachment]')).forEach(function (btn) {
@@ -1271,60 +1216,274 @@
     const comment = commentEl ? commentEl.value : '';
     const pendingFile = hasPendingAttachment(request.uid) ? state.pendingAttachment.file : null;
 
-    renderSavingDock(action);
+    // Paint the modal first, then do the heavy work on the next frame.
+    showSavingModal(action, request);
+    requestAnimationFrame(function () {
+      setTimeout(function () {
+        applyOptimisticDecision(request, action);
 
-    if (pendingFile) {
-      const reader = new FileReader();
-      reader.onload = function () {
-        const base64 = String(reader.result).split(',')[1] || '';
-        proceedWithDecision(request, action, comment, { name: pendingFile.name, mimeType: pendingFile.type || 'application/octet-stream', base64: base64 });
-      };
-      reader.onerror = function () { proceedWithDecision(request, action, comment, null); };
-      reader.readAsDataURL(pendingFile);
-    } else {
-      proceedWithDecision(request, action, comment, null);
+        if (pendingFile) {
+          const reader = new FileReader();
+          reader.onload = function () {
+            const base64 = String(reader.result).split(',')[1] || '';
+            proceedWithDecision(request, action, comment, { name: pendingFile.name, mimeType: pendingFile.type || 'application/octet-stream', base64: base64 });
+          };
+          reader.onerror = function () { proceedWithDecision(request, action, comment, null); };
+          reader.readAsDataURL(pendingFile);
+        } else {
+          proceedWithDecision(request, action, comment, null);
+        }
+      }, 0);
+    });
+  }
+
+   // ---- Durable batched submit ---------------------------------------------
+  const DECISION_FLUSH_DELAY_MS = 0;     
+  const DECISION_MAX_ATTEMPTS = 3;
+
+  // Runs synchronously on click: the card leaves the left list at once.
+  function applyOptimisticDecision(request, action) {
+    request.Status = action;
+    state.lockedStatusByUid[request.uid] = action;
+    if (state.pendingAttachment && state.pendingAttachment.uid === request.uid) state.pendingAttachment = null;
+
+    const wasSelected = state.selectedUid === request.uid;
+    const nextUid = wasSelected ? pickNextPendingUid(request.uid) : null;
+
+    removeDecidedCard(request.uid);
+    recomputeNotifBadgeFromState();
+
+    if (wasSelected) {
+      if (nextUid) {
+        if (isMobileView()) closeDetail(); else selectItem(nextUid);
+      } else {
+        el.actionDock.innerHTML = buildActionDockHtml(request);
+        const pillHost = document.querySelector('.detail-status-pill');
+        if (pillHost) pillHost.outerHTML = statusPillHtml(action, 'detail-status-pill');
+      }
     }
   }
 
-  function renderSavingDock(action) {
-    el.actionDock.innerHTML =
-      '<div class="decided-banner">' +
-        '<span class="auth-spinner" style="width:15px;height:15px;border-width:2px;"></span>' +
-        '<span>Saving your ' + (action === 'Approved' ? 'approval' : 'response') + '…</span>' +
-      '</div>';
+  function proceedWithDecision(request, action, comment, attachmentData) {
+    state.decisionQueue.push({ request: request, action: action, comment: comment, attachmentData: attachmentData });
+    updateSavingBadge();
+    scheduleDecisionFlush();
   }
 
-  function proceedWithDecision(request, action, comment, attachmentData) {
+  function scheduleDecisionFlush() {
+    clearTimeout(state.decisionFlushTimer);
+    state.decisionFlushTimer = setTimeout(flushDecisionQueue, DECISION_FLUSH_DELAY_MS);
+  }
+
+  function flushDecisionQueue() {
+    clearTimeout(state.decisionFlushTimer);
+    if (!state.decisionQueue.length) return;
+    const batch = state.decisionQueue.splice(0, state.decisionQueue.length);
+    sendDecisionBatch(batch, 1);
+  }
+
+  function sendDecisionBatch(batch, attempt) {
+    if (attempt === 1) state.decisionInFlight += batch.length;
+    updateSavingBadge();
+
+    const payload = batch.map(function (item) {
+      return {
+        requestId: item.request.RequestID,
+        uid: item.request.uid,
+        action: item.action,
+        comment: item.comment,
+        attachmentData: item.attachmentData || null
+      };
+    });
+
     google.script.run
-      .withSuccessHandler(function (result) {
-        request.Status = action;
-        state.lockedStatusByUid[request.uid] = action;
-        if (state.pendingAttachment && state.pendingAttachment.uid === request.uid) state.pendingAttachment = null;
-
-        updateCardPill(request.uid, action);
-
-        // Fire-and-forget, exactly as before: a failure here can never look
-        // like a failed approve/reject since the primary write already
-        // succeeded.
-        google.script.run
-          .withFailureHandler(function (err) { showToast('error', 'Decision saved, but the audit log entry failed: ' + (err.message || err)); })
-          .logAuditEntry(request.RequestID, action, comment, state.sessionToken, request.uid, result && result.decisionAttachmentUrl);
-        google.script.run
-          .withFailureHandler(function (err) { console.warn('Staging sync failed (non-fatal): ' + (err.message || err)); })
-          .syncApprovalToStaging(request.RequestID, action, comment, state.sessionToken, request.uid, result && result.decisionAttachmentUrl);
-
-        showToast('success', 'Request ' + request.RequestID + ' ' + action.toLowerCase() + '.');
-
-        if (state.selectedUid === request.uid) {
-          el.actionDock.innerHTML = buildActionDockHtml(request);
-          const pillHost = document.querySelector('.detail-status-pill');
-          if (pillHost) pillHost.outerHTML = statusPillHtml(action, 'detail-status-pill');
-          loadAuditTrail(request.RequestID);
-        }
-        recomputeNotifBadgeFromState();
+      .withSuccessHandler(function (results) {
+        state.decisionInFlight -= batch.length;
+        onDecisionBatchSaved(batch, results || []);
+        updateSavingBadge();
       })
-      .withFailureHandler(function (err) { handleDecisionFailure(request, err); })
-      .updateApprovalStatus(request.RequestID, action, attachmentData, state.sessionToken, request.uid, comment);
+      .withFailureHandler(function (err) {
+        // Retrying is safe: the server de-duplicates by decision key.
+        if (attempt < DECISION_MAX_ATTEMPTS) {
+          setTimeout(function () { sendDecisionBatch(batch, attempt + 1); }, 800 * attempt);
+          return;
+        }
+        state.decisionInFlight -= batch.length;
+        batch.forEach(function (item) { rollbackDecision(item, err); });
+        updateSavingBadge();
+      })
+      .submitDecisionsBatch(payload, state.sessionToken);
+  }
+
+  function onDecisionBatchSaved(batch, results) {
+    const jobKeys = [];
+    const savedItems = [];
+
+    batch.forEach(function (item, i) {
+      const res = results[i];
+      if (res && res.ok) {
+        savedItems.push(item);
+        if (res.jobKey) jobKeys.push(res.jobKey);
+      } else {
+        rollbackDecision(item, { message: (res && res.error) || 'No response from server' });
+      }
+    });
+
+    // Confirmation modal is now shown by the processing-modal timer.
+
+    if (!jobKeys.length) return;
+
+    // Non-critical: finish audit + staging now. If this call is lost (tab closed),
+    // the 1-minute sweeper completes the same jobs on the server.
+    google.script.run
+      .withSuccessHandler(function (out) {
+        out = out || {};
+        Object.keys(out).forEach(function (k) {
+          if (out[k] && out[k].audit && out[k].audit.ok === false) {
+            console.warn('Audit write pending retry: ' + out[k].audit.error);
+          }
+        });
+        const sel = state.requests.find(function (x) { return x.uid === state.selectedUid; });
+        if (sel && batch.some(function (b) { return b.request.RequestID === sel.RequestID; })) {
+          loadAuditTrail(sel.RequestID);
+        }
+      })
+      .withFailureHandler(function () { /* sweeper will finish these */ })
+      .processOutboxJobs(jobKeys, state.sessionToken);
+  }
+
+  // ---- Action confirmation modal (replaces the success toast) ----------------
+  const CONFIRM_MODAL_MS = 3500; // keep in sync with confirmTimer in Styles.html
+  let confirmModalTimeout = null;
+  let confirmModalBound = false;
+
+  function showConfirmModal(items) {
+    const modal = document.getElementById('confirm-modal');
+    if (!modal) return;
+
+    if (!confirmModalBound) {
+      confirmModalBound = true;
+      document.getElementById('confirm-modal-close').addEventListener('click', hideConfirmModal);
+      document.getElementById('confirm-modal-ok').addEventListener('click', hideConfirmModal);
+      modal.addEventListener('click', function (e) { if (e.target === modal) hideConfirmModal(); });
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && !modal.classList.contains('hidden')) hideConfirmModal();
+      });
+    }
+
+    const first = items[0];
+    const single = items.length === 1;
+    const rejected = single && first.action === 'Rejected';
+
+    let title;
+    title = 'Your response has been recorded';
+
+    document.getElementById('confirm-modal-title').textContent = title;
+    const iconEl = document.getElementById('confirm-modal-icon');
+    iconEl.innerHTML = checkIconSvg();
+    iconEl.classList.remove('is-rejected');
+
+    modal.classList.remove('hidden');
+    const card = modal.querySelector('.confirm-modal-card');
+    if (card) card.focus();
+
+    // Restart the auto-close countdown bar + timer.
+    const bar = document.getElementById('confirm-modal-timer-bar');
+    if (bar) {
+      bar.style.animationDuration = (CONFIRM_MODAL_MS / 1000) + 's';
+      bar.classList.remove('run'); void bar.offsetWidth; bar.classList.add('run');
+    }
+    clearTimeout(confirmModalTimeout);
+    confirmModalTimeout = setTimeout(hideConfirmModal, CONFIRM_MODAL_MS);
+  }
+
+  function hideConfirmModal() {
+    clearTimeout(confirmModalTimeout);
+    const modal = document.getElementById('confirm-modal');
+    if (modal) modal.classList.add('hidden');
+  }
+
+  function rollbackDecision(item, err) {
+    const uid = item.request.uid;
+    // The confirmation now appears on a timer, so cancel it if this save failed.
+    pendingConfirmItems = pendingConfirmItems.filter(function (p) { return p.request.uid !== uid; });
+    if (!pendingConfirmItems.length) {
+      clearTimeout(savingModalTimeout);
+      const sm = document.getElementById('saving-modal');
+      if (sm) sm.classList.add('hidden');
+      hideConfirmModal();
+    }
+    const live = state.requests.find(function (x) { return x.uid === uid; }) || item.request;
+    live.Status = 'Pending';
+    if (state.requests.indexOf(live) === -1) state.requests.push(live);
+    delete state.lockedStatusByUid[uid];
+    state.blacklistedUids.delete(uid);
+    applyFilters();
+    if (state.selectedUid === uid) renderDetail(live);
+    showToast('error', 'Could not save ' + item.request.RequestID + ' — it was returned to your list: ' +
+      ((err && err.message) || err));
+  }
+
+  // Small "Saving…" badge so users know not to close the tab yet.
+    // Blocking modal: stays up until every queued/in-flight decision is acknowledged.
+  const SAVING_MODAL_MS = 3500;
+  let savingModalTimeout = null;
+  let savingModalExpired = false;
+  let pendingConfirmItems = [];
+
+  function showSavingModal(action, request) {
+    const modal = document.getElementById('saving-modal');
+    if (!modal) return;
+    document.getElementById('saving-modal-title').textContent =
+      action === 'Rejected' ? 'Processing your rejection…'
+      : (request && isXclb(request) ? 'Processing your sign-off…' : 'Processing your approval…');
+    document.getElementById('saving-modal-sub').textContent = 'Please wait while we update your request.';
+    savingModalExpired = false;
+    modal.classList.remove('hidden');
+    const card = modal.querySelector('.saving-modal-card');
+    if (card) card.focus();
+
+    // Processing modal only stays up for 2 seconds.
+    clearTimeout(savingModalTimeout);
+    pendingConfirmItems.push({ action: action, request: request });
+    savingModalTimeout = setTimeout(function () {
+      savingModalExpired = true;
+      modal.classList.add('hidden');
+      // Swap straight into the confirmation modal, no gap.
+      const items = pendingConfirmItems;
+      pendingConfirmItems = [];
+      if (items.length) showConfirmModal(items);
+    }, SAVING_MODAL_MS);
+  }
+
+  function updateSavingBadge() {
+    const modal = document.getElementById('saving-modal');
+    if (!modal) return;
+    const pending = state.decisionQueue.length + state.decisionInFlight;
+    if (pending > 1) {
+      document.getElementById('saving-modal-title').textContent = 'Processing ' + pending + ' decisions…';
+    }
+    // Visibility is controlled only by the 2-second timer in showSavingModal.
+    if (savingModalExpired) modal.classList.add('hidden');
+  }
+
+  // ---- Post-decision helpers ---------------------------------------------
+  function pickNextPendingUid(uid) {
+    const list = state.filteredRequests;
+    const idx = list.findIndex(function (r) { return r.uid === uid; });
+    if (idx === -1) return null;
+    const neighbour = list[idx + 1] || list[idx - 1];
+    return neighbour ? neighbour.uid : null;
+  }
+
+  // A decided request leaves the Pending list immediately (card, count, pager).
+  function removeDecidedCard(uid) {
+    state.filteredRequests = state.filteredRequests.filter(function (r) { return r.uid !== uid; });
+    const card = document.getElementById('deck-card-' + uid);
+    if (card) { card.style.display = 'none'; if (card.parentNode) card.parentNode.removeChild(card); }
+    if (state.filteredRequests.length === 0) el.sidebarEmpty.classList.remove('hidden');
+    updateSidebarCount();
+    updatePager();
   }
 
   function handleDecisionFailure(request, err) {
@@ -1341,6 +1500,15 @@
   // ==========================================================================
   function checkNotifications() {
     google.script.run.withSuccessHandler(renderNotifications).withFailureHandler(function () {}).fetchNotifications(state.sessionToken);
+  }
+
+  // Same rule as fetchNotifications() in Code.gs: created in the last 24h, or still Pending (max 20).
+  function notificationsFromState() {
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    return state.requests.filter(function (r) {
+      const created = new Date(r.CreatedAt).getTime();
+      return (!isNaN(created) && created >= cutoff) || (r.Status || '').toLowerCase() === 'pending';
+    }).slice(0, 20);
   }
 
   function notifHeaderState(status) {
@@ -1392,123 +1560,14 @@
   }
 
   // ==========================================================================
-  // VIEW SWITCH + TABLE VIEW
-  // ==========================================================================
-  function bindViewSwitch() {
-    el.viewSwitch.addEventListener('click', function (e) {
-      const btn = e.target.closest('[data-view]');
-      if (btn) setView(btn.dataset.view, true);
-    });
-    el.tableFilter.addEventListener('click', function (e) {
-      const btn = e.target.closest('[data-status]');
-      if (!btn) return;
-      state.tableStatusFilter = btn.dataset.status;
-      setActiveSegment(el.tableFilter, 'status', state.tableStatusFilter);
-      renderTableView();
-    });
-  }
-
-  function readSavedView() {
-    try { return localStorage.getItem(VIEW_STORAGE_KEY) === 'table' ? 'table' : 'inbox'; } catch (e) { return 'inbox'; }
-  }
-
-  function setView(view, remember) {
-    state.activeView = view === 'table' ? 'table' : 'inbox';
-    const isTable = state.activeView === 'table';
-    el.appBody.classList.toggle('hidden', isTable);
-    el.tableView.classList.toggle('hidden', !isTable);
-    setActiveSegment(el.viewSwitch, 'view', state.activeView);
-    if (isTable) {
-      el.appShell.classList.remove('detail-open');
-      renderTableView();
-    }
-    if (remember) {
-      try { localStorage.setItem(VIEW_STORAGE_KEY, state.activeView); } catch (e) {}
-    }
-  }
-
-  function setActiveSegment(container, dataKey, value) {
-    Array.from(container.querySelectorAll('.segmented-btn')).forEach(function (b) {
-      const on = b.dataset[dataKey] === value;
-      b.classList.toggle('active', on);
-      b.setAttribute('aria-selected', on ? 'true' : 'false');
-    });
-  }
-
-  function isPendingStatus(r) { return (r.Status || '').toLowerCase() === 'pending'; }
-
-  function renderTableView() {
-    if (!el.tableBody) return;
-    const pendingCount = state.requests.filter(isPendingStatus).length;
-    el.tableSummary.textContent = state.requests.length + ' total · ' + pendingCount + ' pending';
-
-    const filter = state.tableStatusFilter;
-    const rows = state.requests
-      .filter(function (r) { return filter === 'All' || (r.Status || '').toLowerCase() === filter.toLowerCase(); })
-      .slice()
-      // Pending first; within each group keep the server's newest-first order.
-      .sort(function (a, b) { return (isPendingStatus(b) ? 1 : 0) - (isPendingStatus(a) ? 1 : 0); });
-
-    el.tableEmpty.textContent = state.sidebarLoaded ? 'No requests to show.' : 'Loading…';
-    el.tableEmpty.classList.toggle('hidden', rows.length > 0);
-    el.tableBody.innerHTML = rows.map(function (r) {
-      return '<tr class="' + (isPendingStatus(r) ? 'is-pending' : '') + '" data-uid="' + escapeAttr(r.uid) + '" tabindex="0">' +
-        '<td class="cell-id">' + escapeHtml(r.RequestID) + '</td>' +
-        '<td class="col-module">' + escapeHtml(moduleLabelFor(r.AppSource)) + '</td>' +
-        '<td class="cell-title">' + escapeHtml(r.Title) + '</td>' +
-        '<td class="col-requester">' + escapeHtml(r.RequesterName) + '</td>' +
-        '<td class="col-created" title="' + escapeAttr(formatDateTime(r.CreatedAt)) + '">' + relativeTime(r.CreatedAt) + '</td>' +
-        '<td>' + statusPillHtml(r.Status) + '</td>' +
-      '</tr>';
-    }).join('');
-
-    Array.from(el.tableBody.querySelectorAll('tr')).forEach(function (tr) {
-      const open = function () { setView('inbox', true); selectItem(tr.dataset.uid); };
-      tr.addEventListener('click', open);
-      tr.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
-    });
-  }
-
-  // ==========================================================================
   // PROFILE + SIGN OUT
   // ==========================================================================
   function renderProfile(auth) {
     el.profileName.textContent = auth.name;
     el.profileRole.textContent = auth.role + (auth.department ? ' · ' + auth.department : '');
     el.profileAvatar.textContent = initials(auth.name);
-    el.profileMenuName.textContent = auth.name;
-    el.profileMenuEmail.textContent = auth.email;
-  }
-
-  function bindProfileMenu() {
-    el.profileChip.addEventListener('click', function (e) {
-      e.stopPropagation();
-      el.notifPopover.classList.add('hidden');
-      el.linksPopover.classList.add('hidden');
-      toggleProfileMenu();
-    });
-    el.switchAccountBtn.addEventListener('click', handleSwitchAccount);
-    el.menuSignOutBtn.addEventListener('click', handleSignOut);
-    el.logoutBtn.addEventListener('click', handleSignOut);
-  }
-
-  // Binds the signed-in Google account as this user's aprEmail for the daily
-  // Pending digest (see bindReminderRecipient / runAprEmailDigest).
-  function bindDailyDigest() {
-    el.profileMenuDigest.textContent = 'Setting up daily reminders…';
-    const tokenAtCall = state.sessionToken;
-    google.script.run
-      .withSuccessHandler(function (info) {
-        if (state.sessionToken !== tokenAtCall || !info) return;
-        const hour = info.hour % 12 || 12;
-        el.profileMenuDigest.textContent =
-          'Daily Pending reminder at ' + hour + (info.hour < 12 ? ' AM' : ' PM') + ' to ' + info.aprEmail;
-      })
-      .withFailureHandler(function () {
-        if (state.sessionToken !== tokenAtCall) return;
-        el.profileMenuDigest.textContent = 'Daily reminders could not be set up.';
-      })
-      .bindReminderRecipient(state.sessionToken);
+    if (el.profileMenuName) el.profileMenuName.textContent = auth.name || '';
+    if (el.profileMenuEmail) el.profileMenuEmail.textContent = auth.email || '';
   }
 
     function toggleProfileMenu(force) {
@@ -1520,124 +1579,28 @@
 
   function resetAppForSignedOutState() {
     if (state.pollHandle) { clearInterval(state.pollHandle); state.pollHandle = null; }
-    performCloseDetail();
     state.user = null;
     state.sessionToken = null;
     state.requests = [];
     state.filteredRequests = [];
     state.selectedUid = null;
-    state.sidebarLoaded = false;
-    state.blacklistedUids = new Set();
-    state.lockedStatusByUid = {};
-    state.lastNotifIds = new Set();
-    state.pendingAttachment = null;
-    el.requestStack.innerHTML = '';
-    el.tableBody.innerHTML = '';
-    el.notifList.innerHTML = '';
-    updateNotifBadge(0);
     el.appShell.classList.add('hidden');
     toggleProfileMenu(false);
   }
 
-  function revokeOAuthAccessToken() {
-    const token = state.oauthAccessToken;
-    state.oauthAccessToken = null;
-    if (token && window.google && google.accounts && google.accounts.oauth2) {
-      try { google.accounts.oauth2.revoke(token, function () {}); } catch (e) {}
-    }
+   function showSignedOutGate_(message) {
+    resetAuthGate(message);
+    el.authStatusText.classList.add('muted');
+    renderAuthOptions({ mode: 'signedOut' }); // also hides the spinner
   }
 
-  function handleSignOut() {
-    toggleProfileMenu(false);
-    const tokenToClear = state.sessionToken;
-
-    if (window.google && window.google.accounts && window.google.accounts.id) {
-      try { google.accounts.id.disableAutoSelect(); } catch (e) {}
-    }
-    revokeOAuthAccessToken();
-
-    google.script.run
-      .withSuccessHandler(function () {
-        resetAppForSignedOutState();
-        resetAuthGate('You have been signed out.');
-        el.authStatusText.classList.add('muted');
-        renderAuthOptions({ mode: 'signedOut' });
-      })
-      .withFailureHandler(function () {
-        // Even if the server call fails, still drop the local session so the
-        // person isn't stuck signed in on this device.
-        resetAppForSignedOutState();
-        resetAuthGate('You have been signed out.');
-        el.authStatusText.classList.add('muted');
-        renderAuthOptions({ mode: 'signedOut' });
-      })
-      .signOut(tokenToClear);
-  }
-
-  // Opens Google's account chooser straight away (GIS token client with
-  // prompt=select_account). The picked account is verified server-side by
-  // authenticateWithAccessToken(), which starts a fresh session for it; the
-  // old session is ended. If the token client isn't available (no OAuth
-  // client ID configured, or the GIS script failed to load), fall back to
-  // the sign-in screen with the Google button.
   function handleSwitchAccount() {
     toggleProfileMenu(false);
-
-    if (window.google && window.google.accounts && window.google.accounts.id) {
-      try { google.accounts.id.disableAutoSelect(); } catch (e) {}
-    }
-
-    const clientId = el.authCard.dataset.clientId;
-    const hasTokenClient = !!(clientId && window.google && google.accounts && google.accounts.oauth2);
-    if (!hasTokenClient) {
-      google.script.run
-        .withSuccessHandler(finishSwitchAccount)
-        .withFailureHandler(finishSwitchAccount)
-        .signOut(state.sessionToken);
-      return;
-    }
-
-    if (!state.oauthTokenClient) {
-      state.oauthTokenClient = google.accounts.oauth2.initTokenClient({
-        client_id: clientId,
-        scope: 'openid email profile',
-        callback: onSwitchAccountToken,
-        error_callback: function (err) {
-          // Popup closed or blocked: stay signed in as the current account.
-          const blocked = err && err.type === 'popup_failed_to_open';
-          showToast(blocked ? 'error' : 'info', blocked
-            ? 'Popup was blocked. Allow popups for this site to switch accounts.'
-            : 'Account switch cancelled.');
-        }
-      });
-    }
-    state.oauthTokenClient.requestAccessToken({ prompt: 'select_account' });
-  }
-
-  function onSwitchAccountToken(response) {
-    if (!response || response.error || !response.access_token) {
-      showToast('error', 'Account switch failed. Please try again.');
-      return;
-    }
-    const previousToken = state.sessionToken;
-    revokeOAuthAccessToken();
-    state.oauthAccessToken = response.access_token;
-
+    const token = state.sessionToken;
     resetAppForSignedOutState();
-    resetAuthGate('Switching account…');
-    if (previousToken) google.script.run.withFailureHandler(function () {}).signOut(previousToken);
-
-    google.script.run
-      .withSuccessHandler(onAuthResolved)
-      .withFailureHandler(function (err) { onAuthResolved({ authorized: false, reason: err.message || String(err) }); })
-      .authenticateWithAccessToken(response.access_token);
-  }
-
-  function finishSwitchAccount() {
-    resetAppForSignedOutState();
-    resetAuthGate('Choose an account to continue.');
-    el.authStatusText.classList.add('muted');
-    renderAuthOptions({ mode: 'signedOut' });
+    try { google.script.run.signOut(token); } catch (e) {}
+    showSignedOutGate_('Choose an account to continue.');
+    goTop_(chooserUrl_()); // opens the Google account picker right away
   }
 
   function initials(name) { return (name || '?').trim().split(/\s+/).slice(0, 2).map(function (p) { return p[0]; }).join('').toUpperCase(); }
@@ -1647,6 +1610,22 @@
   // ==========================================================================
     function bindGlobalEvents() {
     bindSearchInputs();
+    bindProfileMenu();
+
+    // Durability: warn before leaving while decisions are unsent/unacknowledged,
+    // and push the queue out immediately if the page is being hidden/closed.
+    window.addEventListener('beforeunload', function (e) {
+      if (state.decisionQueue.length || state.decisionInFlight > 0) {
+        flushDecisionQueue();
+        e.preventDefault();
+        e.returnValue = '';
+        return '';
+      }
+    });
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'hidden') flushDecisionQueue();
+    });
+    window.addEventListener('pagehide', flushDecisionQueue);
 
     el.syncBtn.addEventListener('click', function () {
       if (el.syncBtn.classList.contains('syncing')) return;
@@ -1657,7 +1636,6 @@
     el.notifBtn.addEventListener('click', function (e) {
       e.stopPropagation();
       el.linksPopover.classList.add('hidden');
-      toggleProfileMenu(false);
       el.notifPopover.classList.toggle('hidden');
       state.notifBadgeSuppressed = true;
       updateNotifBadge(0);
@@ -1668,7 +1646,6 @@
     document.addEventListener('click', function (e) {
       if (!el.notifPopover.contains(e.target) && !el.notifBtn.contains(e.target)) el.notifPopover.classList.add('hidden');
       if (!el.linksPopover.contains(e.target) && !el.linksBtn.contains(e.target)) el.linksPopover.classList.add('hidden');
-      if (!el.profileMenu.contains(e.target) && !el.profileChip.contains(e.target)) toggleProfileMenu(false);
     });
 
     el.lightboxClose.addEventListener('click', closeLightbox);
@@ -1679,7 +1656,6 @@
       if (!el.lightboxOverlay.classList.contains('hidden')) closeLightbox();
       el.notifPopover.classList.add('hidden');
       el.linksPopover.classList.add('hidden');
-      toggleProfileMenu(false);
     });
 
     window.addEventListener('resize', function () {
@@ -1693,6 +1669,32 @@
       if (isMobileView() && el.appBody.classList.contains('show-detail')) {
         performCloseDetail();
       }
+    });
+  }
+
+  // ---- Profile menu: Switch account / Sign out ---------------------------
+  function bindProfileMenu() {
+    if (!el.profileChip || !el.profileMenu) return;
+
+    el.profileChip.addEventListener('click', function (e) {
+      e.stopPropagation();
+      el.notifPopover.classList.add('hidden');
+      el.linksPopover.classList.add('hidden');
+      toggleProfileMenu();
+    });
+
+    if (el.switchAccountBtn) {
+      el.switchAccountBtn.addEventListener('click', function (e) { e.stopPropagation(); handleSwitchAccount(); });
+    }
+
+    // Capture phase, so it still runs when another handler stops propagation.
+    document.addEventListener('click', function (e) {
+      if (el.profileMenu.classList.contains('hidden')) return;
+      if (!el.profileMenu.contains(e.target) && !el.profileChip.contains(e.target)) toggleProfileMenu(false);
+    }, true);
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') toggleProfileMenu(false);
     });
   }
 
@@ -1770,6 +1772,29 @@
   function findDetailValue(details, keyLower) {
     const found = details.find(function (d) { return (d.k || '').toString().trim().toLowerCase() === keyLower; });
     return found ? found.v : '';
+  }
+
+  // Case/punctuation-insensitive lookup: 'Employee No.' === 'employee no' === 'EMPLOYEE NO'
+  function findDetailValueLoose(details, candidates) {
+    const norm = function (s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); };
+    const wanted = candidates.map(norm);
+    const found = details.find(function (d) { return wanted.indexOf(norm(d.k)) !== -1; });
+    return found ? found.v : '';
+  }
+
+  function isXclb(r) {
+    return (r.AppSource || '').toString().trim().toUpperCase() === 'XCLB';
+  }
+
+  // Text for .req-card-meta in the left deck
+  function cardMetaText(r) {
+    if (isXclb(r)) {
+      const category = findDetailValueLoose(parseDetailsJson(r.DetailsJSON), ['category', 'exit category', 'exit type']);
+      const d = new Date(r.CreatedAt);
+      const dateText = isNaN(d.getTime()) ? '' : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+      return [category, dateText].filter(Boolean).join(' • ');
+    }
+    return r.RequesterName || '';
   }
 
   function computeRequestSignature(r) {

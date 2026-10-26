@@ -1,16 +1,16 @@
 <!DOCTYPE html>
-<html>
+<html data-theme="light">
 <head>
   <base target="_top">
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>Approval Dashboard</title>
-  <link rel="preconnect" href="https://cdn.jsdelivr.net">
+  
+  <!--<link rel="preconnect" href="https://cdn.jsdelivr.net">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource-variable/geist-sans/wght.css">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource-variable/geist-mono/wght.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource-variable/geist-mono/wght.css"> -->
   <link rel="manifest" href="<?= getWebAppBaseUrl_() ?>?pwa=manifest">
-  <meta name="theme-color" content="#2f5cf0">
-  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <meta name="theme-color" id="webapp-exec-url" content="<?= getWebAppBaseUrl_() ?>">
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', function () {
@@ -24,18 +24,32 @@
       window.__deferredInstallPrompt = e;
     });
   </script>
+    <!-- Theme (UI only): light by default, remembered in this browser. -->
+  <script>
+    (function () {
+      var root = document.documentElement, KEY = 'apr-theme-v2', t = 'light';
+      try { t = localStorage.getItem(KEY) === 'dark' ? 'dark' : 'light'; } catch (e) {}
+      root.setAttribute('data-theme', t);
+      document.addEventListener('click', function (e) {
+        var btn = e.target && e.target.closest ? e.target.closest('#theme-btn') : null;
+        if (!btn) return;
+        var next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+        root.setAttribute('data-theme', next);
+        try { localStorage.setItem(KEY, next); } catch (err) {}
+      });
+    })();
+  </script>
   <?!= include('Styles'); ?>
 </head>
 <body>
 
   <!-- ============================== AUTH GATE ============================== -->
   <div id="auth-gate" class="auth-gate">
-    <div id="auth-card" class="auth-card" data-client-id="<?= getOAuthClientId() ?>">
+    <div id="auth-card" class="auth-card">
+      <div class="auth-brand">Approval Dashboard</div>
       <div id="auth-spinner" class="auth-spinner"></div>
       <p id="auth-status-text" class="auth-status-text">Checking your session&hellip;</p>
-      <div id="auth-signin-wrap" class="auth-signin-wrap hidden">
-        <button id="auth-signin-btn" type="button" class="hidden"></button>
-      </div>
+      <div id="auth-signin-wrap" class="auth-signin-wrap hidden"></div>
     </div>
   </div>
 
@@ -53,12 +67,6 @@
         </div>
       </div>
 
-      <!-- Inbox / Table view switch -->
-      <div id="view-switch" class="segmented view-switch" role="tablist" aria-label="View">
-        <button type="button" class="segmented-btn active" data-view="inbox" role="tab" aria-selected="true">Inbox</button>
-        <button type="button" class="segmented-btn" data-view="table" role="tab" aria-selected="false">Table</button>
-      </div>
-
       <!-- <div class="topbar-search">
         <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
           <circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/>
@@ -69,6 +77,15 @@
       </div> -->
 
        <div class="topbar-actions">
+        <button id="theme-btn" type="button" class="icon-btn theme-toggle" aria-label="Toggle dark / light mode" title="Toggle theme">
+          <svg class="i-sun" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <svg class="i-moon" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
         <button id="sync-btn" type="button" class="icon-btn" aria-label="Sync now">
           <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
             <path d="M4 12a8 8 0 0 1 14.5-4.5M20 12a8 8 0 0 1-14.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
@@ -116,37 +133,22 @@
               <span id="profile-name" class="profile-name">&nbsp;</span>
               <span id="profile-role" class="profile-role">&nbsp;</span>
             </div>
-            <svg class="chevron" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-              <path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
+          <svg class="chevron" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
-          <div id="profile-menu" class="popover profile-menu hidden" role="menu">
+
+          <div id="profile-menu" class="popover profile-menu hidden" role="menu" aria-labelledby="profile-chip">
             <div class="profile-menu-header">
-              <div id="profile-menu-name" class="profile-menu-name">&nbsp;</div>
-              <div id="profile-menu-email" class="profile-menu-email">&nbsp;</div>
+              <div id="profile-menu-name" class="profile-name"></div>
+              <div id="profile-menu-email" class="profile-menu-email"></div>
             </div>
-            <div id="profile-menu-digest" class="profile-menu-digest">Setting up daily reminders&hellip;</div>
             <button id="switch-account-btn" type="button" class="menu-item menu-item-neutral" role="menuitem">
               <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                 <path d="M7 7h11l-3-3M17 17H6l3 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
-              <span>Switch Google Account</span>
-            </button>
-            <button id="menu-signout-btn" type="button" class="menu-item" role="menuitem">
-              <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                <path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 16l4-4-4-4M14 12H4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-              </svg>
-              <span>Sign out</span>
+              <span>Switch account</span>
             </button>
           </div>
         </div>
-
-        <button id="logout-btn" type="button" class="logout-pill" aria-label="Log out">
-          <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 16l4-4-4-4M14 12H4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-          <span>Log out</span>
-        </button>
       </div>
     </header>
 
@@ -227,38 +229,6 @@
       </div>
 
     </div>
-
-    <!-- ---- Table view (all of this approver's records, Pending flagged) ---- -->
-    <section id="table-view" class="table-view surface-card hidden" aria-label="All requests">
-      <div class="table-toolbar">
-        <div class="table-title-wrap">
-          <h2 class="table-title">All Requests</h2>
-          <span id="table-summary" class="table-summary">&nbsp;</span>
-        </div>
-        <div id="table-filter" class="segmented" role="tablist" aria-label="Filter by status">
-          <button type="button" class="segmented-btn active" data-status="All">All</button>
-          <button type="button" class="segmented-btn" data-status="Pending">Pending</button>
-          <button type="button" class="segmented-btn" data-status="Approved">Approved</button>
-          <button type="button" class="segmented-btn" data-status="Rejected">Rejected</button>
-        </div>
-      </div>
-      <div class="table-scroll">
-        <table class="apple-table">
-          <thead>
-            <tr>
-              <th>Request ID</th>
-              <th class="col-module">Module</th>
-              <th>Title</th>
-              <th class="col-requester">Requester</th>
-              <th class="col-created">Created</th>
-              <th>Status</th>
-            </tr>
-          </thead>
-          <tbody id="table-body"></tbody>
-        </table>
-        <div id="table-empty" class="table-empty hidden">No requests to show.</div>
-      </div>
-    </section>
   </div>
 
   <!-- ============================== LIGHTBOX ============================== -->
@@ -270,10 +240,35 @@
       </svg>
     </button>
   </div>
+  
+  <div id="saving-modal" class="saving-modal hidden" role="alertdialog" aria-modal="true" aria-live="assertive">
+    <div class="saving-modal-card" tabindex="-1">
+      <div class="auth-spinner saving-modal-spinner"></div>
+      <div id="saving-modal-title" class="saving-modal-title">Processing decision…</div>
+      <div id="saving-modal-sub" class="saving-modal-sub">Please wait while we update your request.</div>
+    </div>
+  </div>
+
+  <!-- ============================== CONFIRMATION MODAL ============================== -->
+  <div id="confirm-modal" class="confirm-modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+    <div class="confirm-modal-card" tabindex="-1">
+      <button id="confirm-modal-close" type="button" class="confirm-modal-close" aria-label="Close">
+        <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+        </svg>
+      </button>
+      <div id="confirm-modal-icon" class="confirm-modal-icon"></div>
+      <div id="confirm-modal-title" class="confirm-modal-title"></div>
+      <!-- <div class="confirm-modal-success">Your response has been recorded</div> -->
+      <!-- <div class="confirm-modal-sub">Action saved successfully. System records are updating.</div> -->
+      <button id="confirm-modal-ok" type="button" class="confirm-modal-ok">Done</button>
+      <div class="confirm-modal-timer"><span id="confirm-modal-timer-bar"></span></div>
+    </div>
+  </div>
 
   <!-- ============================== TOASTS ============================== -->
-  <div id="toast-container" class="toast-container"></div>
 
+  <script>window.__BOOT_AUTH__ = <?!= bootAuth ?>;</script>
   <?!= include('JavaScript'); ?>
 </body>
 </html>

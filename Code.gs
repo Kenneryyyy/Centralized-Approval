@@ -111,11 +111,17 @@ const DECISION_ATTACHMENTS_FOLDER_ID = '1FtxMfvW5k45zpCx-TCu7RKR96EyLsqsN';
 
 // managers-table cache — see resolveManagerAuth_ / getManagersCached_.
 const MANAGERS_CACHE_KEY = 'managers_directory_cache_v1';
-const MANAGERS_CACHE_TTL_SECONDS = 300; // 5 minutes
+const MANAGERS_CACHE_TTL_SECONDS = 3600; // 1 hour; freshness comes from warmManagersCache every 5 min
 
 // NEW (7. Performance): short-lived per-approver cache for fetchApprovalData.
 const APPROVAL_DATA_CACHE_PREFIX = 'approval_data_v1_';
 const APPROVAL_DATA_CACHE_TTL_SECONDS = 8;
+
+// Durable outbox for post-decision work (audit log + staging sync).
+const OUTBOX_PREFIX = 'outbox_v1_';
+const OUTBOX_CLAIM_SECONDS = 120;   // a job claimed within this window is skipped by other runners
+const OUTBOX_MAX_ATTEMPTS = 20;     // after this, the job stays in storage for manual inspection
+const OUTBOX_MAX_COMMENT_CHARS = 2500; // Script Properties values max ~9KB
 
 // ---------------------------------------------------------------------------
 // STAGING DESTINATION ROUTING
@@ -130,13 +136,18 @@ const STAGING_API_KEY = 'V2-RPuvq-CuScq-mmjAa-vVm3G-sLGep-Y9knD-MG0xh-xRsBV';
 const HRCONNECT_APP_ID = '21a28128-1649-41bd-9828-d1db01ea53ef'; 
 const HRCONNECT_API_KEY = 'V2-Zx0Wi-h3YZK-cEiid-7mrnk-yjXPc-J9GAH-aW3NM-eaq4X';
 
+//XC PROD
 const XC_APP_ID = 'd133ff70-94a4-4fc9-8ea9-5fcbe8f81f4f';
 const XC_API_KEY = 'V2-rumFG-7tgt8-VCiPD-9wVrq-StLWm-mRprs-VDuzI-ijdmi';
+
+//xc dev fast
+//const XC_APP_ID = 'ad94286c-7188-46ad-b5e9-0af3deab77a4';
+//const XC_API_KEY = 'V2-XE8Fe-Mx6EJ-toAPH-wFxri-J379n-P4hle-DlG6M-1YH4M';
 
 const MASTERLIST_APP_ID = XC_APP_ID;
 const MASTERLIST_API_KEY = XC_API_KEY;
 const MASTERLIST_TABLE = 'MASTERLIST';
-const MASTERLIST_IMAGE_CACHE_PREFIX = 'emp_img_v6_';
+const MASTERLIST_IMAGE_CACHE_PREFIX = 'emp_img_v8_';
 const MASTERLIST_IMAGE_CACHE_TTL_SECONDS = 300; // 5 minutes
 
 const STAGING_DESTINATIONS = {
@@ -387,21 +398,23 @@ function findEmployeeImageBlobFromDrive_(relativePath) {
     }
   }
 
-  const folderId = getCachedFolderIdByName_(folderName);
-  const folder = folderId ? DriveApp.getFolderById(folderId) : null;
-  if (!folder) {
-    Logger.log('Drive folder "%s" not found or not accessible to this script.', folderName);
-    return null;
+  // Check EVERY folder with this name, not just the first one.
+  const folders = DriveApp.getFoldersByName(folderName);
+  let foundAnyFolder = false;
+  while (folders.hasNext()) {
+    foundAnyFolder = true;
+    const files = folders.next().getFilesByName(fileName);
+    if (files.hasNext()) {
+      const file = files.next();
+      try { cache.put(fileIdKey, file.getId(), MASTERLIST_ID_CACHE_TTL_SECONDS); } catch (err) { /* non-fatal */ }
+      return file.getBlob();
+    }
   }
 
-  const files = folder.getFilesByName(fileName);
-  if (!files.hasNext()) {
-    Logger.log('File "%s" not found inside Drive folder "%s".', fileName, folderName);
-    return null;
-  }
-  const file = files.next();
-  try { cache.put(fileIdKey, file.getId(), MASTERLIST_ID_CACHE_TTL_SECONDS); } catch (err) { /* non-fatal */ }
-  return file.getBlob();
+  Logger.log(foundAnyFolder
+    ? 'File "' + fileName + '" not found in any Drive folder named "' + folderName + '".'
+    : 'No Drive folder named "' + folderName + '" is accessible to this script.');
+  return null;
 }
 
 function employeeImageCacheKey_(keyType, keyValue) {
@@ -425,7 +438,7 @@ function getEmployeeImageUrl(employeeNo, sessionToken) {
   const cache = CacheService.getScriptCache();
   const cacheKey = employeeImageCacheKey_('empno', employeeNo);
   const cached = cache.get(cacheKey);
-  if (cached !== null) return cached;
+    if (cached) return cached;
 
   let dataUrl = '';
   try {
@@ -435,7 +448,7 @@ function getEmployeeImageUrl(employeeNo, sessionToken) {
   }
 
   try {
-    cache.put(cacheKey, dataUrl, MASTERLIST_IMAGE_CACHE_TTL_SECONDS);
+    if (dataUrl) cache.put(cacheKey, dataUrl, MASTERLIST_IMAGE_CACHE_TTL_SECONDS);
   } catch (err) {
     // Large photos may exceed CacheService's ~100KB/key limit — caching is
     // skipped then; correctness unaffected, just no 5-minute speed-up.
@@ -451,7 +464,7 @@ function getEmployeeImageUrlByEmail(email, sessionToken) {
   const cache = CacheService.getScriptCache();
   const cacheKey = employeeImageCacheKey_('email', email);
   const cached = cache.get(cacheKey);
-  if (cached !== null) return cached;
+  if (cached) return cached;
 
   let dataUrl = '';
   try {
@@ -461,7 +474,7 @@ function getEmployeeImageUrlByEmail(email, sessionToken) {
   }
 
   try {
-    cache.put(cacheKey, dataUrl, MASTERLIST_IMAGE_CACHE_TTL_SECONDS);
+    if (dataUrl) cache.put(cacheKey, dataUrl, MASTERLIST_IMAGE_CACHE_TTL_SECONDS);
   } catch (err) {
     // non-fatal, see note above.
   }
@@ -495,25 +508,26 @@ function doGet(e) {
     activeEmail = '';
   }
 
-  // Session.getActiveUser().getEmail() returns '' when:
-  //  - "Who has access" is set to "Anyone" (fully anonymous access), or
-  //  - the visitor's domain privacy settings block sharing their identity
-  //    even when they are signed into a Google account.
-  // In that case we can't make a server-side decision yet — fall through to
-  // the client-side Google Sign-In flow already built into this app
-  // (see getUserAuthStatus / authenticateWithIdToken in this file), which
-  // re-checks identity via an explicit sign-in token instead of the
-  // ambient session. We only hard-deny here when we DO have an email and
-  // it's not on the list.
-  if (activeEmail && !isUserAuthorized(activeEmail)) {
-    return HtmlService.createTemplateFromFile('AccessDenied')
-      .evaluate()
-      .setTitle('Access Denied')
-      .addMetaTag('viewport', 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no')
-      .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+  // Resolve the manager record ONCE: use it for the gate and hand it to the page,
+  // so the browser doesn't need another google.script.run call to learn who it is.
+  let bootAuth = null;
+  if (activeEmail) {
+    const auth = resolveManagerAuth_(activeEmail);
+    if (!auth.authorized) {
+      return HtmlService.createTemplateFromFile('AccessDenied')
+        .evaluate()
+        .setTitle('Access Denied')
+        .addMetaTag('viewport', 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no')
+        .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+    }
+    bootAuth = auth;
   }
 
-  return HtmlService.createTemplateFromFile('Index')
+  const indexTpl = HtmlService.createTemplateFromFile('Index');
+  // '<' is escaped so a value containing "</script>" can't break out of the inline script.
+  indexTpl.bootAuth = bootAuth ? JSON.stringify(bootAuth).replace(/</g, '\\u003c') : 'null';
+
+  return indexTpl
     .evaluate()
     .setTitle('Approval Dashboard')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no')
@@ -593,21 +607,42 @@ function getManagersCached_() {
     }
   }
 
-  const managers = appSheetFind_(TABLES.MANAGERS);
-  try {
-    cache.put(MANAGERS_CACHE_KEY, JSON.stringify(managers), MANAGERS_CACHE_TTL_SECONDS);
-  } catch (err) {
-    // CacheService has a ~100KB per-key limit. If the managers table is
-    // large enough to exceed it, caching is simply skipped — auth still
-    // works correctly, just without the speed-up.
-    Logger.log('Could not cache managers directory (non-fatal): ' + err.message);
-  }
-  return managers;
+  return refreshManagersCache_();
 }
 
 /** Run manually (▶ in the editor) after editing the managers table if you don't want to wait out the 5-minute cache TTL. */
 function bustManagersCache() {
   CacheService.getScriptCache().remove(MANAGERS_CACHE_KEY);
+}
+
+/** Fetches managers from AppSheet and caches ONLY the fields auth uses. */
+function refreshManagersCache_() {
+  const rows = appSheetFind_(TABLES.MANAGERS);
+  const slim = rows.map(function (m) {
+    return {
+      Email: (m.Email || m.email || '').toString().trim(),
+      Name: m.Name || m.name || '',
+      Role: m.Role || m.role || '',
+      Department: m.Department || m.department || ''
+    };
+  });
+  try {
+    CacheService.getScriptCache().put(MANAGERS_CACHE_KEY, JSON.stringify(slim), MANAGERS_CACHE_TTL_SECONDS);
+  } catch (err) {
+    Logger.log('Could not cache managers directory (non-fatal): ' + err.message);
+  }
+  return slim;
+}
+
+/** Trigger target: keeps the cache warm so no user ever pays for the AppSheet call. */
+function warmManagersCache() { refreshManagersCache_(); }
+
+/** RUN ONCE manually from the editor (▶). Safe to re-run. */
+function installManagersWarmTrigger() {
+  ScriptApp.getProjectTriggers()
+    .filter(function (t) { return t.getHandlerFunction() === 'warmManagersCache'; })
+    .forEach(function (t) { ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('warmManagersCache').timeBased().everyMinutes(5).create();
 }
 
 /** Shared lookup: is this email in the `managers` table? */
@@ -664,48 +699,7 @@ function authenticateWithIdToken(idToken) {
     return { authorized: false, reason: 'Your Google email address is not verified.' };
   }
 
-  return startTokenSession_(info.email);
-}
-
-/**
- * "Switch Google Account" path. The client opens Google's account chooser
- * (GIS token client, prompt=select_account) and sends back the access token
- * for whichever account was picked. We verify it was issued to THIS app's
- * OAuth client, read the verified email from it, and start a token session
- * for that account exactly like authenticateWithIdToken does.
- */
-function authenticateWithAccessToken(accessToken) {
-  const clientId = getOAuthClientId();
-  if (!clientId) {
-    return { authorized: false, reason: 'Google Sign-In is not configured for this app.' };
-  }
-  if (!accessToken) {
-    return { authorized: false, reason: 'Missing sign-in token.' };
-  }
-
-  const url = 'https://oauth2.googleapis.com/tokeninfo?access_token=' + encodeURIComponent(accessToken);
-  const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
-  if (response.getResponseCode() !== 200) {
-    return { authorized: false, reason: 'Could not verify your Google sign-in. Please try again.' };
-  }
-
-  const info = JSON.parse(response.getContentText());
-  if (info.aud !== clientId && info.azp !== clientId) {
-    return { authorized: false, reason: 'This sign-in token was not issued for this app.' };
-  }
-  if (!info.email) {
-    return { authorized: false, reason: 'Google did not share an email address for this account.' };
-  }
-  if (info.email_verified !== 'true' && info.email_verified !== true) {
-    return { authorized: false, reason: 'Your Google email address is not verified.' };
-  }
-
-  return startTokenSession_(info.email);
-}
-
-/** Shared by both token sign-in paths: manager check + cached session token. */
-function startTokenSession_(email) {
-  const auth = resolveManagerAuth_(email);
+  const auth = resolveManagerAuth_(info.email);
   if (!auth.authorized) return auth;
 
   const sessionToken = Utilities.getUuid();
@@ -943,18 +937,38 @@ function updateApprovalStatus(requestId, action, attachmentData, sessionToken, u
 
   appSheetEdit_(TABLES.APPROVALS, [updatePayload]);
 
-  // NEW (7. Performance): bust this approver's short-lived queue cache so a
-  // forced refresh right after this returns is guaranteed fresh.
   invalidateApprovalDataCache_(auth.email);
 
-    return {
+  // DURABILITY: record the follow-up work (audit + staging) on the SERVER
+  // before returning, so closing the browser can no longer lose it.
+  // If this throws, the client sees a failure and retries; the Edit above is
+  // idempotent and enqueueOutboxJob_ de-duplicates.
+  const jobKey = enqueueOutboxJob_({
+    requestId: requestId,
+    action: action,
+    comment: String(comment || '').substring(0, OUTBOX_MAX_COMMENT_CHARS),
+    uid: uid || row.uid || row.Uid || '',
+    actorName: auth.name,
+    actorEmail: auth.email,
+    attachmentUrl: decisionAttachmentUrl,
+    appSource: row.AppSource || '',
+    queuedAt: new Date().toISOString(),
+    auditDone: false,
+    syncDone: false,
+    attempts: 0,
+    claimedAt: 0,
+    lastError: ''
+  });
+
+  return {
     success: true,
     requestId: requestId,
     status: action,
     actorName: auth.name,
     actorEmail: auth.email,
     uid: row.uid || row.Uid || uid || '',
-    decisionAttachmentUrl: decisionAttachmentUrl
+    decisionAttachmentUrl: decisionAttachmentUrl,
+    jobKey: jobKey
   };
 }
 
@@ -1020,7 +1034,7 @@ function sendStatusToExternalApp(appSource, requestId, action, comment, actorEma
     return null;
   }
 
-  // ★★★ StagingAllReq / StagingEntries / StagingXC field mapping ★★★
+  // ★★★ StagingAllReq / StagingEntries / StagingXC field mapping 
   const rowData = {
     uid: row.uid || row.Uid || '',
     RequestID: requestId,
@@ -1065,6 +1079,28 @@ function syncApprovalToStaging(requestId, action, comment, sessionToken, uid, de
 }
 
 /**
+ * Fast path: the client calls this right after updateApprovalStatus() so the
+ * audit timeline/staging row appear immediately. It simply processes the
+ * outbox job that updateApprovalStatus() already queued. If the client never
+ * gets here (tab closed), sweepOutbox() finishes the job within ~1 minute.
+ * Always returns normally.
+ */
+
+function finalizeApprovalDecision(requestId, action, comment, sessionToken, uid, decisionAttachmentUrl) {
+  const auth = resolveAuth_(sessionToken);
+  if (!auth.authorized) throw new Error(auth.reason || 'Unauthorized');
+
+  let out = { audit: { ok: true, error: '' }, sync: { ok: true, error: '' } };
+  try {
+    const result = processOutboxJob_(outboxKey_(uid, requestId, action));
+    if (result) out = result; // null = already done by the sweeper, or claimed elsewhere
+  } catch (err) {
+    out.sync = { ok: false, error: String((err && err.message) || err) };
+    Logger.log('finalizeApprovalDecision failed (sweeper will retry): ' + out.sync.error);
+  }
+  return out;
+}
+/**
  * Convenience wrapper for any caller that wants EVERYTHING in one blocking
  * round trip (status write + audit log + staging sync). Unlike the primary
  * UI flow (updateApprovalStatus + async syncApprovalToStaging), this stays
@@ -1091,6 +1127,203 @@ function handleApprovalAction(requestId, action, comment, attachmentData, sessio
   }
 
   return statusResult;
+}
+
+// ===========================================================================
+// DURABLE OUTBOX  (audit log + staging sync that must never be lost)
+// ===========================================================================
+
+function outboxKey_(uid, requestId, action) {
+  return OUTBOX_PREFIX + (uid || requestId) + '__' + action;
+}
+
+/** Saves a job. If one already exists for this decision, returns its key without overwriting. */
+function enqueueOutboxJob_(job) {
+  const props = PropertiesService.getScriptProperties();
+  const key = outboxKey_(job.uid, job.requestId, job.action);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    if (!props.getProperty(key)) {
+      props.setProperty(key, JSON.stringify(job));
+    }
+  } finally {
+    lock.releaseLock();
+  }
+  return key;
+}
+
+/** Atomically takes ownership of a job so the client fast-path and the sweeper never double-process it. */
+function claimOutboxJob_(key) {
+  const props = PropertiesService.getScriptProperties();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const raw = props.getProperty(key);
+    if (!raw) return null;
+    const job = JSON.parse(raw);
+    const now = Date.now();
+    if (job.claimedAt && (now - job.claimedAt) < OUTBOX_CLAIM_SECONDS * 1000) return null;
+    if ((job.attempts || 0) >= OUTBOX_MAX_ATTEMPTS) {
+      Logger.log('Outbox job exceeded max attempts, needs manual review: ' + key + ' | ' + job.lastError);
+      return null;
+    }
+    job.claimedAt = now;
+    job.attempts = (job.attempts || 0) + 1;
+    props.setProperty(key, JSON.stringify(job));
+    return job;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Writes one auditLogs row without needing a user session (used by the outbox). */
+function writeAuditRow_(job) {
+  const auditRow = {
+    RequestID: job.requestId,
+    ActorName: job.actorName,
+    ActorEmail: job.actorEmail,
+    Action: job.action,
+    // Use the time the decision was MADE, not the time the sweeper ran.
+    Timestamp: Utilities.formatDate(new Date(job.queuedAt), 'GMT+8', "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"),
+    Comment: job.comment || '',
+    Attachment: job.attachmentUrl || ''
+  };
+  appSheetAdd_(TABLES.AUDIT_LOGS, [auditRow]);
+}
+
+/**
+ * Runs the not-yet-done steps of one job. Each step is tracked separately
+ * (auditDone / syncDone) so a retry never repeats a step that already succeeded.
+ * Returns {audit, sync} or null if the job is gone/claimed by someone else.
+ */
+function processOutboxJob_(key) {
+  const job = claimOutboxJob_(key);
+  if (!job) return null;
+
+  const props = PropertiesService.getScriptProperties();
+  const out = { audit: { ok: true, error: '' }, sync: { ok: true, error: '' } };
+  const errors = [];
+
+  if (!job.auditDone) {
+    try {
+      writeAuditRow_(job);
+      job.auditDone = true;
+    } catch (err) {
+      out.audit = { ok: false, error: String((err && err.message) || err) };
+      errors.push('audit: ' + out.audit.error);
+    }
+  }
+
+  if (!job.syncDone) {
+    try {
+      const row = resolveApprovalRow_(job.requestId, job.uid);
+      if (!row) throw new Error('CentralizedApproval row not found for ' + job.requestId);
+      // Returns null (and logs) if no staging destination exists for the AppSource; treated as done.
+      sendStatusToExternalApp(
+        job.appSource || row.AppSource, job.requestId, job.action,
+        job.comment, job.actorEmail, row.uid || row.Uid || job.uid, row, job.attachmentUrl
+      );
+      job.syncDone = true;
+    } catch (err) {
+      out.sync = { ok: false, error: String((err && err.message) || err) };
+      errors.push('sync: ' + out.sync.error);
+    }
+  }
+
+  if (job.auditDone && job.syncDone) {
+    props.deleteProperty(key);          // finished: remove from the outbox
+  } else {
+    job.claimedAt = 0;                  // release so the sweeper can retry
+    job.lastError = errors.join(' | ');
+    props.setProperty(key, JSON.stringify(job));
+    Logger.log('Outbox job incomplete, will retry: ' + key + ' | ' + job.lastError);
+  }
+  return out;
+}
+
+/** Time-driven safety net: finishes any job the browser never completed. */
+function sweepOutbox() {
+  const all = PropertiesService.getScriptProperties().getProperties();
+  const keys = Object.keys(all).filter(function (k) { return k.indexOf(OUTBOX_PREFIX) === 0; });
+  const started = Date.now();
+  for (let i = 0; i < keys.length; i++) {
+    if (Date.now() - started > 4 * 60 * 1000) break; // stay under the 6-min limit; next run continues
+    try {
+      processOutboxJob_(keys[i]);
+    } catch (err) {
+      Logger.log('sweepOutbox error on ' + keys[i] + ': ' + err.message);
+    }
+  }
+}
+
+/** RUN ONCE manually from the editor (▶) to install the 1-minute sweeper. Safe to re-run. */
+function installOutboxSweeper() {
+  ScriptApp.getProjectTriggers()
+    .filter(function (t) { return t.getHandlerFunction() === 'sweepOutbox'; })
+    .forEach(function (t) { ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('sweepOutbox').timeBased().everyMinutes(1).create();
+}
+
+/** Diagnostic: run from the editor to see anything stuck. */
+function inspectOutbox() {
+  const all = PropertiesService.getScriptProperties().getProperties();
+  const keys = Object.keys(all).filter(function (k) { return k.indexOf(OUTBOX_PREFIX) === 0; });
+  Logger.log('Pending outbox jobs: ' + keys.length);
+  keys.forEach(function (k) { Logger.log(k + ' => ' + all[k]); });
+}
+
+/**
+ * ONE-CALL batch endpoint. The client sends every pending decision in a single
+ * google.script.run request, so there is one request to dispatch before the tab
+ * closes instead of 10-20 competing ones. Each item succeeds or fails independently.
+ *
+ * decisions: [{requestId, uid, action, comment, attachmentData}]
+ */
+function submitDecisionsBatch(decisions, sessionToken) {
+  const auth = resolveAuth_(sessionToken);
+  if (!auth.authorized) throw new Error(auth.reason || 'Unauthorized');
+  if (!Array.isArray(decisions) || !decisions.length) return [];
+
+  const results = [];
+  decisions.forEach(function (d) {
+    try {
+      const r = updateApprovalStatus(
+        d.requestId, d.action, d.attachmentData || null, sessionToken, d.uid, d.comment
+      );
+      results.push({ ok: true, requestId: d.requestId, uid: r.uid, status: r.status,
+                     decisionAttachmentUrl: r.decisionAttachmentUrl, jobKey: r.jobKey });
+    } catch (err) {
+      results.push({ ok: false, requestId: d.requestId, uid: d.uid || '',
+                     error: String((err && err.message) || err) });
+    }
+  });
+
+  // Return right away: the decisions are already durable. Audit + staging are
+  // finished by processOutboxJobs() (client fast path) or sweepOutbox() (safety net).
+  return results;
+}
+
+/**
+ * Fast path called by the client AFTER the batch is acknowledged. Not critical:
+ * if the tab is already closed, sweepOutbox() completes these jobs within ~1 minute.
+ */
+function processOutboxJobs(jobKeys, sessionToken) {
+  const auth = resolveAuth_(sessionToken);
+  if (!auth.authorized) throw new Error(auth.reason || 'Unauthorized');
+
+  const out = {};
+  const started = Date.now();
+  (jobKeys || []).forEach(function (k) {
+    if (String(k).indexOf(OUTBOX_PREFIX) !== 0) return; // only touch outbox keys
+    if (Date.now() - started > 4 * 60 * 1000) return;
+    try {
+      out[k] = processOutboxJob_(k) || { audit: { ok: true, error: '' }, sync: { ok: true, error: '' } };
+    } catch (err) {
+      out[k] = { audit: { ok: false, error: String((err && err.message) || err) }, sync: { ok: false, error: '' } };
+    }
+  });
+  return out;
 }
 
 /** Requests created within the last 24h, or still Pending, for the notification bell. */
@@ -1258,4 +1491,23 @@ function diagnoseEmployeePhoto() {
     Logger.log('ERROR: ' + err.message);
     Logger.log('Stack: ' + err.stack);
   }
+}
+
+// Fetch one request at a time (fast, even with thousands of emails)
+function getRequest(index) {
+  const threads = GmailApp.search('label:requests', index, 1); // start, max
+  if (!threads.length) return null;
+  const t = threads[0];
+  const m = t.getMessages()[0];
+  return {
+    subject: t.getFirstMessageSubject(),
+    from: m.getFrom(),
+    date: m.getDate().toString(),
+    body: m.getPlainBody().slice(0, 2000)
+  };
+}
+
+function getTotalCount() {
+  // search() returns max 500 per call; loop if you expect more
+  return GmailApp.search('label:requests', 0, 500).length;
 }
