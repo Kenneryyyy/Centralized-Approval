@@ -153,7 +153,6 @@
   .topbar-brand { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
   .brand-icon {
     width: 34px; height: 34px; border-radius: 9px;
-    //background: linear-gradient(135deg, #3358f4, #7c3aed);
     display: flex; align-items: center; justify-content: center; color: #fff;
     flex-shrink: 0;
   }
@@ -809,26 +808,13 @@
     font-size: 11px; color: var(--text-tertiary); font-weight: 600; pointer-events: none;
   }
 
-  .action-btn {
-    flex-shrink: 0; height: 42px; border: none; border-radius: var(--radius-sm); padding: 0 22px;
-    font-size: 13.5px; font-weight: 700; color: #fff;
-    display: flex; align-items: center; justify-content: center; gap: 6px;
-    transition: filter 0.15s var(--ease);
-  }
-  .action-btn svg { width: 14px; height: 14px; }
-  .action-btn:hover { filter: brightness(1.08); }
-  .action-btn:active { transform: scale(0.98); }
-  .action-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-  .btn-approve { background: var(--green); }
-  .btn-reject { background: var(--red); }
-  .btn-signoff { background: var(--accent); }
+  
 
   .decided-banner {
     flex: 1; display: flex; align-items: center; justify-content: center; gap: 8px;
     font-size: 13.5px; font-weight: 650; padding: 11px; border-radius: var(--radius-sm); background: var(--bg);
   }
   .decided-banner svg { width: 15px; height: 15px; flex-shrink: 0; }
-
   .saving-modal {
     position: fixed; inset: 0; z-index: 500;
     display: flex; align-items: center; justify-content: center;
@@ -841,9 +827,19 @@
     border-radius: var(--radius-lg); box-shadow: var(--shadow-lg);
     outline: none;
   }
-  .saving-modal-spinner { width: 36px; height: 36px; border-width: 3px; margin-bottom: 8px; }
+  .saving-modal-icon {
+    width: 44px; height: 44px; border-radius: 50%; margin-bottom: 6px;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--accent-soft); color: var(--accent);
+  }
+  .saving-modal-icon svg { width: 22px; height: 22px; }
+  .saving-modal-icon[data-action="Approved"] { background: var(--green-soft); color: var(--green); }
+  .saving-modal-icon[data-action="Rejected"] { background: var(--red-soft); color: var(--red); }
   .saving-modal-title { font-size: 16px; font-weight: 700; color: var(--text-primary); }
   .saving-modal-sub { font-size: 13px; color: var(--text-secondary); line-height: 1.5; }
+  .saving-modal-bar { position: relative; width: 100%; height: 4px; margin-top: 14px; border-radius: 999px; background: var(--border); overflow: hidden; }
+  .saving-modal-bar span { position: absolute; top: 0; bottom: 0; left: -40%; width: 40%; border-radius: 999px; background: var(--accent); animation: savingSlide 1.1s var(--ease) infinite; }
+  @keyframes savingSlide { to { left: 100%; } }
 
   /* ==========================================================================
      TOASTS
@@ -908,17 +904,7 @@
     .detail-title { font-size: 16px; line-height: 1.3; margin-bottom: 5px; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
     .detail-meta-line { font-size: 11.5px; gap: 6px; row-gap: 3px; }
     .detail-status-pill { order: 0; flex-shrink: 0; margin-top: 1px; }
-
     .detail-tabs { display: none; }
-
-    .action-dock { flex-wrap: nowrap; }
-
-    .action-btn { padding: 0 14px; gap: 0; flex-shrink: 0; }
-    .action-btn span { display: none; }
-    .action-btn svg { width: 17px; height: 17px; }
-
-    .attach-file-btn { padding: 0 12px; }
-    .attach-file-btn span { display: none; }
 
   }
 
@@ -1073,4 +1059,385 @@
   .confirm-modal-timer span { display: block; height: 100%; width: 100%; background: #22C55E; transform-origin: left; opacity: 0.6; }
   .confirm-modal-timer span.run { animation: confirmTimer 3.5s linear forwards; }
   @keyframes confirmTimer { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+
+  /* ---- Decision confirmation modal ---- */
+  .decision-modal {
+    position: fixed; inset: 0; z-index: 450;
+    display: flex; align-items: center; justify-content: center; padding: 16px;
+    background: rgba(20, 22, 26, 0.5);
+    animation: fadeIn 0.18s var(--ease);
+  }
+  .decision-modal-card {
+    position: relative; width: 460px; max-width: 100%; max-height: 100%;
+    display: flex; flex-direction: column; outline: none;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius-lg); box-shadow: var(--shadow-lg);
+    animation: popIn 0.22s var(--ease-spring);
+  }
+  .decision-modal-head { display: flex; align-items: flex-start; gap: 12px; padding: 20px 52px 14px 20px; position: relative; }
+  .decision-modal-head .confirm-modal-close { top: 14px; right: 14px; }
+  .decision-modal-icon { width: 38px; height: 38px; border-radius: 50%; flex-shrink: 0; display: flex; align-items: center; justify-content: center; }
+  .decision-modal-icon svg { width: 18px; height: 18px; }
+  .decision-modal-icon.tone-approve { background: var(--green-soft); color: var(--green); }
+  .decision-modal-icon.tone-reject  { background: var(--red-soft);   color: var(--red); }
+  .decision-modal-icon.tone-signoff { background: var(--accent-soft); color: var(--accent); }
+  .decision-modal-heading { min-width: 0; }
+  .decision-modal-title { font-size: 16.5px; font-weight: 750; letter-spacing: -0.01em; color: var(--text-primary); line-height: 1.3; }
+  .decision-modal-sub { font-size: 12.5px; color: var(--text-tertiary); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .decision-modal-body { padding: 4px 20px 6px; overflow-y: auto; -webkit-overflow-scrolling: touch; min-height: 0; }
+  .decision-field-label { font-size: 12.5px; font-weight: 700; color: var(--text-primary); margin: 10px 0 6px; display: block; }
+  .decision-optional { font-weight: 550; color: var(--text-tertiary); }
+  .decision-textarea-wrap { position: relative; }
+  .decision-textarea {
+    width: 100%; resize: vertical; min-height: 92px; max-height: 220px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text-primary);
+    border-radius: var(--radius-sm); padding: 10px 12px 24px; font: inherit; font-size: 13.5px; line-height: 1.5;
+    outline: none; transition: border-color 0.15s var(--ease);
+  }
+  .decision-textarea:focus { border-color: var(--accent); }
+  .decision-textarea.invalid { border-color: var(--red); }
+  .decision-counter { position: absolute; right: 10px; bottom: 7px; font-size: 11px; color: var(--text-tertiary); font-weight: 600; pointer-events: none; }
+  .decision-field-error { font-size: 12px; color: var(--red); font-weight: 600; margin-top: 6px; }
+
+  .decision-attach-section { margin-top: 6px; }
+  .decision-file-pick {
+    display: inline-flex; align-items: center; gap: 7px; height: 38px; padding: 0 14px;
+    border: 1px dashed var(--border-strong); border-radius: var(--radius-sm); background: var(--bg);
+    font-size: 13px; font-weight: 650; color: var(--text-secondary);
+    transition: background 0.14s var(--ease), color 0.14s var(--ease);
+  }
+  .decision-file-pick svg { width: 15px; height: 15px; }
+  .decision-file-pick:hover { background: var(--hover); color: var(--text-primary); }
+  .decision-file-chosen {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 10px 8px 12px; margin-top: 8px;
+    border: 1px solid var(--accent-soft-strong); background: var(--accent-soft); border-radius: var(--radius-sm);
+  }
+  .decision-file-name { font-size: 13px; font-weight: 650; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .decision-file-remove { border: none; background: transparent; color: var(--text-secondary); width: 24px; height: 24px; border-radius: 50%; font-size: 12px; flex-shrink: 0; }
+  .decision-file-remove:hover { background: var(--hover); color: var(--text-primary); }
+
+  .decision-modal-foot { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 20px 18px; }
+  .decision-btn {
+    height: 40px; padding: 0 20px; border: 1px solid transparent; border-radius: var(--radius-sm);
+    font-size: 13.5px; font-weight: 700; color: #fff; transition: filter 0.15s var(--ease), background 0.15s var(--ease);
+  }
+  .decision-btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; }
+  .decision-btn svg { width: 15px; height: 15px; flex-shrink: 0; }
+  .decision-btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; }
+  .decision-btn svg { width: 15px; height: 15px; flex-shrink: 0; }
+  .decision-btn:hover { filter: brightness(1.08); }
+  .decision-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .decision-btn-ghost { background: transparent; color: var(--text-secondary); border-color: var(--border); }
+  .decision-btn-ghost:hover { background: var(--hover); color: var(--text-primary); filter: none; }
+  .decision-btn-approve { background: var(--green); }
+  .decision-btn-reject  { background: var(--red); }
+  .decision-btn-signoff { background: var(--accent); }
+
+  @media (max-width: 520px) {
+    .decision-modal { align-items: center; justify-content: center; padding: 16px; }
+    .decision-modal-card { width: 100%; max-width: 460px; border-radius: var(--radius-lg); }
+    .decision-textarea { font-size: 16px; min-height: 76px; } /* 16px stops iOS zoom-on-focus */
+    .decision-modal-head { padding: 16px 48px 10px 16px; }
+    .decision-modal-body { padding: 2px 16px 4px; }
+    .decision-modal-foot { padding: 12px 16px 16px; }
+    .decision-modal-foot { flex-wrap: wrap; }
+    .decision-modal-foot .decision-btn { flex: 1 1 0; }
+    .decision-modal-foot .decision-btn-ghost { flex: 1 1 100%; order: 3; }
+  }
+
+/* ==========================================================================
+   ACTION DOCK — single "Action Required" button
+   ========================================================================== */
+.action-dock {
+  flex-shrink: 0;
+  display: flex; justify-content: center; align-items: center;
+  background: transparent; border: none; box-shadow: none;
+  padding: 4px 0 calc(2px + env(safe-area-inset-bottom, 0px));
+}
+.dock-actions { display: flex; justify-content: center; width: 100%; }
+
+.action-required-btn {
+  width: 100%; max-width: 360px; height: 48px; padding: 0 22px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 9px;
+  border: 0; border-radius: 10px; background: var(--accent); color: #fff;
+  font: inherit; font-size: 14.5px; font-weight: 700; line-height: 1; white-space: nowrap;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .18), inset 0 1px 0 rgba(255, 255, 255, .16);
+  -webkit-tap-highlight-color: transparent;
+  transition: filter .15s var(--ease), transform .12s var(--ease);
+}
+.action-required-btn svg { width: 17px; height: 17px; flex-shrink: 0; }
+.action-required-btn:active { transform: scale(.97); filter: brightness(.92); }
+@media (hover: hover) { .action-required-btn:hover { filter: brightness(1.08); } }
+.action-required-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.action-required-btn:disabled { opacity: .5; cursor: not-allowed; }
+
+/* Desktop: button lives in the right column under Quick Links, so the bottom dock is hidden
+   while it only holds that button (banners for decided / e-signature rows still show). */
+.action-required-card { flex-shrink: 0; position: sticky; bottom: 0; padding-top: 4px; background: var(--bg); }
+.action-required-card .action-required-btn { max-width: none; }
+@media (min-width: 1181px) {
+  .action-dock:has(> .dock-mobile-only) { display: none; }
+}
+
+/* E-signature notice: a real card instead of loose text */
+.action-dock .esign-notice {
+  flex: 1; width: 100%; min-width: 0;
+  justify-content: center; text-align: center;
+  gap: 10px; padding: 12px 16px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: 13.5px; font-weight: 600; line-height: 1.45;
+  color: var(--text-primary);
+}
+.action-dock .esign-notice svg { width: 17px; height: 17px; color: var(--accent); }
+
+/* Desktop: line the dock up with the detail column (right column sits beside it) */
+@media (min-width: 1181px) {
+  .action-dock { margin-right: calc(var(--right-col-w) + var(--gap)); }
+}
+
+/* Request Summary fills all remaining height down to the action bar */
+.tab-panel[data-tab-panel="overview"] .info-card:first-child {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+}
+.summary-card .kv-scroll,
+.detail-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* ==========================================================================
+   REFINEMENT LAYER
+   ========================================================================== */
+
+/* ---- Contrast-safe tokens (light). Dark theme keeps its own, higher-specificity values. ---- */
+:root {
+  --text-tertiary: #666b74;   /* 5.3:1 on white (was ~2.6:1) */
+  --green: #15803d;
+  --red:   #c62828;
+  --amber: #b45309;
+  --info:  #1d4ed8;
+
+  --fs-2xs: 11px;
+  --fs-xs:  12px;
+  --fs-sm:  13px;
+  --fs-md:  14px;
+}
+
+/* ---- Type scale: nothing under 11px, secondary text 12px ---- */
+.status-pill, .badge, .count-badge, .kbd-hint { font-size: var(--fs-2xs); }
+.req-card-id, .req-card-meta, .profile-role { font-size: var(--fs-xs); }
+.req-card-time, .timeline-time, .history-time, .comment-time,
+.popover-sub-time, .attachment-row-sub, .decision-counter { font-size: var(--fs-xs); }
+.req-card-title { font-size: var(--fs-md); }
+.req-card-id { color: var(--text-secondary); }
+
+/* ---- Tabular numerals for IDs, dates, counts ---- */
+.req-card-id, .req-card-time, .detail-meta-id, .detail-meta-line, .count-badge, .badge,
+.pager-label, .timeline-time, .history-time, .comment-time, .popover-sub-time,
+.decision-counter, .detail-value, .kv-val, .attachment-row-sub, .pill-count {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Category chip + filter pill dot/count (uses the existing cat-* tokens) ---- */
+.cat-chip {
+  display: inline-flex; align-items: center; flex-shrink: 0;
+  font-size: var(--fs-2xs); font-weight: 700; line-height: 1;
+  padding: 4px 9px; border-radius: 999px; white-space: nowrap;
+}
+.cat-chip.cat-osr   { color: #1d4ed8; }
+.cat-chip.cat-xc    { color: #6d28d9; }
+.cat-chip.cat-jo    { color: #047857; }
+.cat-chip.cat-ar    { color: #4338ca; }
+.cat-chip.cat-prf   { color: #be185d; }
+.cat-chip.cat-leave { color: #b91c1c; }
+.cat-chip.cat-traf  { color: #92400e; }
+.cat-chip.cat-obot  { color: #0e7490; }
+.detail-meta-line .cat-chip { padding: 3px 9px; }
+
+.pill { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
+.pill .pill-dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor !important; flex-shrink: 0; }
+.pill.active .pill-dot { box-shadow: 0 0 0 1.5px #fff; }
+.pill-count { font-size: var(--fs-2xs); font-weight: 700; opacity: .8; }
+
+/* ---- List: no re-animation on background refresh ---- */
+.req-card.no-anim { animation: none; }
+.req-card:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* ---- Skip link ---- */
+.skip-link {
+  position: fixed; left: 12px; top: -48px; z-index: 700;
+  background: var(--accent); color: #fff; padding: 10px 14px; border-radius: var(--radius-sm);
+  font-size: 13px; font-weight: 700; text-decoration: none;
+}
+.skip-link:focus { top: 12px; }
+
+/* ---- Connection banner ---- */
+.conn-banner {
+  flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 14px; border-radius: var(--radius-md);
+  background: var(--amber-soft); border: 1px solid var(--amber);
+  color: var(--text-primary); font-size: var(--fs-sm); font-weight: 600;
+}
+.conn-banner-btn {
+  flex-shrink: 0; height: 32px; padding: 0 14px; border: 1px solid var(--amber);
+  border-radius: var(--radius-sm); background: var(--surface); color: var(--amber);
+  font-size: var(--fs-xs); font-weight: 700;
+}
+.conn-banner-btn:hover { background: var(--amber-soft); }
+
+/* ---- Save status chip (replaces the two blocking modals) ---- */
+.save-status {
+  position: fixed; left: 50%; transform: translateX(-50%);
+  bottom: calc(18px + env(safe-area-inset-bottom, 0px)); z-index: 420;
+  display: inline-flex; align-items: center; gap: 9px; max-width: calc(100vw - 32px);
+  padding: 11px 18px; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow-lg);
+  font-size: var(--fs-sm); font-weight: 650; color: var(--text-primary);
+  animation: popIn .18s var(--ease-spring);
+}
+.save-status-icon { display: inline-flex; width: 16px; height: 16px; }
+.save-status-icon svg { width: 100%; height: 100%; }
+.save-status.is-saved { color: var(--green); }
+.save-status.is-error { color: var(--red); border-color: var(--red); }
+.save-spinner {
+  width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid var(--border-strong); border-top-color: var(--accent);
+  animation: spin .8s linear infinite;
+}
+
+/* ---- Inline error / retry ---- */
+.inline-error, .sidebar-error {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 12px; border-radius: var(--radius-sm);
+  background: var(--red-soft); color: var(--red); font-size: var(--fs-sm); font-weight: 600;
+}
+.sidebar-error { flex-direction: column; align-items: stretch; text-align: center; margin: 8px 2px; padding: 18px 14px; }
+.sidebar-error p { margin: 0; }
+.sidebar-error-detail { font-size: var(--fs-xs); font-weight: 500; color: var(--text-secondary); word-break: break-word; }
+.inline-retry {
+  height: 32px; padding: 0 14px; border: 1px solid currentColor; border-radius: var(--radius-sm);
+  background: var(--surface); color: inherit; font-size: var(--fs-xs); font-weight: 700; flex-shrink: 0;
+}
+
+/* ---- Topbar never overflows on narrow phones ---- */
+.topbar-brand { flex: 1 1 auto; min-width: 0; }
+.brand-text { min-width: 0; }
+.brand-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- Touch targets & no iOS focus-zoom (replaces user-scalable=no) ---- */
+@media (pointer: coarse) {
+  .icon-btn { width: 40px; height: 40px; }
+  .pager-btn { height: 40px; }
+  .pill { min-height: 38px; }
+  .menu-item, .links-item, .popover-item { min-height: 44px; }
+  .confirm-modal-close { width: 40px; height: 40px; }
+  .decision-file-remove { width: 36px; height: 36px; }
+  .decision-btn { height: 44px; }
+  .add-file-btn { min-height: 38px; }
+  .sidebar-search input, .decision-textarea { font-size: 16px; }
+}
+@media (max-width: 860px) {
+  .save-status { bottom: calc(76px + env(safe-area-inset-bottom, 0px)); }  /* clear the Action Required dock */
+}
+
+/* ---- Optional cleanup: old blocking modals no longer exist ---- */
+/* You may delete the .saving-modal* and .confirm-modal* rules. */
+
+/* ==========================================================================
+   DESIGN PASS (impeccable principles: Operate mode — scan fast, act safely)
+   ========================================================================== */
+
+/* Queue rows: titles wrap to two lines instead of truncating to one — the title IS the decision. */
+.req-card-title {
+  white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; line-height: 1.35;
+}
+/* Age cue: anything waiting 3+ days quietly turns amber (colour + weight, text stays "5d ago"). */
+.req-card-time.is-old { color: var(--red); font-weight: 700; }
+
+/* Decision modal: Approve is the primary action. Reject is clearly available but visually
+   quieter, so a fast double-click lands on the safe, expected control. */
+.decision-btn-reject { background: transparent; color: var(--red); border-color: var(--red); }
+.decision-btn-reject:hover { background: var(--red-soft); filter: none; }
+.decision-modal-foot { align-items: center; }
+.decision-modal-foot .decision-btn-ghost { margin-right: auto; }   /* Cancel sits apart from the verdict buttons */
+
+/* Empty detail pane hint */
+.detail-empty-hint { font-size: var(--fs-xs); color: var(--text-tertiary); }
+.detail-empty-hint kbd {
+  font: inherit; font-size: var(--fs-2xs); font-weight: 700; padding: 1px 6px;
+  border: 1px solid var(--border-strong); border-bottom-width: 2px; border-radius: 5px; background: var(--surface);
+}
+@media (pointer: coarse) { .detail-empty-hint { display: none; } }
+
+/* Sidebar: calmer rhythm — a hairline between rows instead of stacked hover boxes */
+.request-stack { gap: 2px; }
+.req-card { padding: 13px 12px; }
+.req-card + .req-card { box-shadow: 0 -1px 0 var(--border); }
+.req-card.active, .req-card:hover { box-shadow: none; }
+
+
+/* ==========================================================================
+   LAYOUT FIXES (desktop): Action Required in the summary header, no dead space
+   ========================================================================== */
+.summary-card .info-card-title .action-required-inline { width: auto; height: 38px; padding: 0 16px; margin-left: 12px; font-size: 13.5px; }
+@media (max-width: 1180px) { .summary-card .info-card-title .action-required-inline { display: none; } }
+
+/* ==========================================================================
+   VIEW AS (impersonation) — amber = "you are not yourself", same token the
+   connection banner uses, so it reads as a state, not a new accent colour.
+   ========================================================================== */
+.viewas-wrap { position: relative; }
+.viewas-wrap.hidden { display: none; }
+#viewas-btn.is-active { background: var(--amber-soft); color: var(--amber); }
+.viewas-popover { right: 0; width: 320px; max-width: calc(100vw - 24px); padding: 10px; }
+.viewas-form { display: flex; flex-direction: column; gap: 6px; padding: 0 6px 4px; }
+.viewas-label { font-size: var(--fs-xs); font-weight: 600; color: var(--text-secondary); }
+.viewas-input {
+  height: 40px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--text-primary); font: inherit; font-size: 14px;
+}
+.viewas-input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-color: transparent; }
+.viewas-error { margin: 0; font-size: var(--fs-xs); font-weight: 600; color: var(--red); }
+.viewas-hint { margin: 2px 0 0; font-size: var(--fs-xs); line-height: 1.45; color: var(--text-tertiary); }
+.viewas-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.viewas-btn {
+  height: 36px; padding: 0 16px; border-radius: var(--radius-sm); border: 1px solid var(--border);
+  background: var(--surface); color: var(--text-primary); font: inherit; font-size: 13px; font-weight: 600;
+}
+.viewas-btn:hover { background: var(--hover); }
+.viewas-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 700; }
+.viewas-btn.primary:hover { filter: brightness(1.08); }
+@media (pointer: coarse) { .viewas-input, .viewas-btn { height: 44px; font-size: 16px; } }
+
+.viewas-banner {
+  flex-shrink: 0; display: flex; align-items: center; gap: 10px;
+  padding: 9px 14px; border-radius: var(--radius-md);
+  background: var(--amber-soft); border: 1px solid var(--amber);
+  color: var(--text-primary); font-size: var(--fs-sm);
+}
+.viewas-banner.hidden { display: none; }
+.viewas-banner > svg { width: 18px; height: 18px; flex-shrink: 0; color: var(--amber); }
+.viewas-banner-text { flex: 1; min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
+.viewas-banner-text b { font-weight: 700; }
+.viewas-banner-email { color: var(--text-secondary); }
+.viewas-banner-ro {
+  margin-left: 8px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--amber);
+  color: var(--amber); font-size: var(--fs-2xs); font-weight: 700; text-transform: uppercase; letter-spacing: .04em; white-space: nowrap;
+}
+.viewas-banner-btn {
+  flex-shrink: 0; height: 32px; padding: 0 16px; border: 1px solid var(--amber);
+  border-radius: var(--radius-sm); background: var(--surface); color: var(--amber);
+  font: inherit; font-size: var(--fs-xs); font-weight: 700;
+}
+.viewas-banner-btn:hover { background: var(--amber-soft); }
+.viewas-banner-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* Hard-to-miss cue on the header itself while impersonating */
+.app-shell.viewing-as .topbar { box-shadow: inset 0 3px 0 var(--amber), var(--shadow-sm, none); }
 </style>

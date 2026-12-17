@@ -3,14 +3,15 @@
 <head>
   <base target="_top">
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Approval Dashboard</title>
   
   <!--<link rel="preconnect" href="https://cdn.jsdelivr.net">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource-variable/geist-sans/wght.css">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource-variable/geist-mono/wght.css"> -->
   <link rel="manifest" href="<?= getWebAppBaseUrl_() ?>?pwa=manifest">
-  <meta name="theme-color" id="webapp-exec-url" content="<?= getWebAppBaseUrl_() ?>">
+  <meta name="theme-color" content="#2f5cf0">
+  <meta name="webapp-exec-url" id="webapp-exec-url" content="<?= getWebAppBaseUrl_() ?>">
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', function () {
@@ -42,6 +43,7 @@
   <?!= include('Styles'); ?>
 </head>
 <body>
+  <a class="skip-link" href="#request-stack">Skip to requests</a>
 
   <!-- ============================== AUTH GATE ============================== -->
   <div id="auth-gate" class="auth-gate">
@@ -126,6 +128,30 @@
           </div>
         </div>
 
+        <div id="viewas-wrap" class="viewas-wrap hidden">
+          <button id="viewas-btn" type="button" class="icon-btn" aria-label="View as another user" aria-haspopup="dialog" aria-expanded="false" title="View as another user">
+            <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+              <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8"/>
+            </svg>
+          </button>
+          <div id="viewas-popover" class="popover viewas-popover hidden" role="dialog" aria-label="View as another user">
+            <div class="popover-header"><span class="popover-title">View as</span></div>
+            <form id="viewas-form" class="viewas-form" novalidate>
+              <label for="viewas-input" class="viewas-label">Approver email</label>
+              <input id="viewas-input" class="viewas-input" type="email" inputmode="email" list="viewas-list"
+                     autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="name@company.com">
+              <datalist id="viewas-list"></datalist>
+              <p id="viewas-error" class="viewas-error hidden" role="alert"></p>
+              <p id="viewas-hint" class="viewas-hint">Shows the requests assigned to this person.</p>
+              <div class="viewas-actions">
+                <button type="button" id="viewas-cancel" class="viewas-btn">Cancel</button>
+                <button type="submit" id="viewas-submit" class="viewas-btn primary">View</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
         <div class="profile-wrap">
           <button id="profile-chip" type="button" class="profile-chip" aria-haspopup="menu" aria-expanded="false">
             <div id="profile-avatar" class="avatar">--</div>
@@ -152,6 +178,20 @@
       </div>
     </header>
 
+    <div id="viewas-banner" class="viewas-banner hidden" role="status" aria-live="polite">
+      <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+        <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8"/>
+      </svg>
+      <span class="viewas-banner-text">Impersonating <b id="viewas-banner-name"></b> <span id="viewas-banner-email" class="viewas-banner-email"></span><span id="viewas-banner-mode" class="viewas-banner-ro">Read-only</span></span>
+      <button id="viewas-exit" type="button" class="viewas-banner-btn">Exit</button>
+    </div>
+
+    <div id="conn-banner" class="conn-banner hidden" role="alert">
+      <span id="conn-banner-text"></span>
+      <button id="conn-banner-retry" type="button" class="conn-banner-btn">Retry now</button>
+    </div>
+
     <!-- ---- Body ---- -->
     <div id="app-body" class="app-body">
 
@@ -168,7 +208,7 @@
           <span id="sidebar-count" class="count-badge">0</span>
         </div>
 
-        <div id="filter-pills" class="filter-pills"></div>
+        <div id="filter-pills" class="filter-pills" role="tablist" aria-label="Filter by request type"></div>
 
         <div class="sidebar-search">
           <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -193,6 +233,7 @@
                 <path d="M8 8h8M8 12h8M8 16h5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
               </svg>
               <p>Select a request to view its details</p>
+              <p class="detail-empty-hint">Tip: press <kbd>↑</kbd> / <kbd>↓</kbd> to move through the queue</p>
             </div>
             <div id="detail-content" class="detail-content hidden"></div>
           </section>
@@ -241,15 +282,66 @@
     </button>
   </div>
   
-  <div id="saving-modal" class="saving-modal hidden" role="alertdialog" aria-modal="true" aria-live="assertive">
-    <div class="saving-modal-card" tabindex="-1">
-      <div class="auth-spinner saving-modal-spinner"></div>
-      <div id="saving-modal-title" class="saving-modal-title">Processing decision…</div>
-      <div id="saving-modal-sub" class="saving-modal-sub">Please wait while we update your request.</div>
+  <!-- ============================== DECISION CONFIRM MODAL ============================== -->
+  <div id="decision-modal" class="decision-modal hidden" role="dialog" aria-modal="true" aria-labelledby="decision-modal-title">
+    <div class="decision-modal-card" tabindex="-1">
+      <div class="decision-modal-head">
+        <div id="decision-modal-icon" class="decision-modal-icon"></div>
+        <div class="decision-modal-heading">
+          <div id="decision-modal-title" class="decision-modal-title"></div>
+          <div id="decision-modal-sub" class="decision-modal-sub"></div>
+        </div>
+        <button id="decision-modal-close" type="button" class="confirm-modal-close" aria-label="Close">
+          <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="decision-modal-body">
+        <label class="decision-field-label" for="decision-comment">
+          Comment <span id="decision-comment-hint" class="decision-optional">(optional)</span>
+        </label>
+        <div class="decision-textarea-wrap">
+          <textarea id="decision-comment" class="decision-textarea" rows="4" maxlength="500"
+                    placeholder="Add a comment for the audit trail…"></textarea>
+          <span id="decision-comment-counter" class="decision-counter">0/500</span>
+        </div>
+        <div id="decision-comment-error" class="decision-field-error hidden"></div>
+
+        <div id="decision-attach-section" class="decision-attach-section hidden">
+          <div class="decision-field-label">Attachment <span class="decision-optional">(optional · image or PDF, max 5 MB)</span></div>
+          <input type="file" id="decision-file-input" class="attach-file-input" accept="image/*,.pdf">
+          <button type="button" id="decision-file-pick" class="decision-file-pick">
+            <span id="decision-file-pick-icon"></span><span>Choose file</span>
+          </button>
+          <div id="decision-file-chosen" class="decision-file-chosen hidden">
+            <span id="decision-file-name" class="decision-file-name"></span>
+            <button type="button" id="decision-file-remove" class="decision-file-remove" aria-label="Remove file">✕</button>
+          </div>
+          <div id="decision-file-error" class="decision-field-error hidden"></div>
+        </div>
+      </div>
+
+      <div class="decision-modal-foot">
+        <button id="decision-cancel" type="button" class="decision-btn decision-btn-ghost">Cancel</button>
+        <button id="decision-reject" type="button" class="decision-btn decision-btn-reject">
+          <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/></svg>
+          <span>Reject</span>
+        </button>
+        <button id="decision-approve" type="button" class="decision-btn decision-btn-approve">
+          <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Approve</span>
+        </button>
+        <button id="decision-signoff" type="button" class="decision-btn decision-btn-signoff hidden">
+          <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Sign Off</span>
+        </button>
+      </div>
     </div>
   </div>
 
-  <!-- ============================== CONFIRMATION MODAL ============================== -->
+  <!-- ============================== DECISION RECORDED (confirmation) ============================== -->
   <div id="confirm-modal" class="confirm-modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
     <div class="confirm-modal-card" tabindex="-1">
       <button id="confirm-modal-close" type="button" class="confirm-modal-close" aria-label="Close">
@@ -259,14 +351,14 @@
       </button>
       <div id="confirm-modal-icon" class="confirm-modal-icon"></div>
       <div id="confirm-modal-title" class="confirm-modal-title"></div>
-      <!-- <div class="confirm-modal-success">Your response has been recorded</div> -->
-      <!-- <div class="confirm-modal-sub">Action saved successfully. System records are updating.</div> -->
+      <div id="confirm-modal-sub" class="confirm-modal-sub"></div>
       <button id="confirm-modal-ok" type="button" class="confirm-modal-ok">Done</button>
       <div class="confirm-modal-timer"><span id="confirm-modal-timer-bar"></span></div>
     </div>
   </div>
 
   <!-- ============================== TOASTS ============================== -->
+  <div id="toast-container" class="toast-container" role="status" aria-live="polite"></div>
 
   <script>window.__BOOT_AUTH__ = <?!= bootAuth ?>;</script>
   <?!= include('JavaScript'); ?>

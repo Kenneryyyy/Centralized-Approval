@@ -93,6 +93,11 @@
 // CONFIGURATION
 // ---------------------------------------------------------------------------
 
+/** Reads a secret from Project Settings → Script Properties. */
+function cfg_(name) {
+  return (PropertiesService.getScriptProperties().getProperty(name) || '').trim();   // pasted keys often carry a stray space/newline
+}
+
 const TABLES = {
   APPROVALS: 'CentralizedApproval',
   MANAGERS: 'managers',
@@ -131,23 +136,20 @@ const OUTBOX_MAX_COMMENT_CHARS = 2500; // Script Properties values max ~9KB
 // ---------------------------------------------------------------------------
 
 const STAGING_APP_ID = 'ccba5fbc-1904-44ee-8706-222a618df974';
-const STAGING_API_KEY = 'V2-RPuvq-CuScq-mmjAa-vVm3G-sLGep-Y9knD-MG0xh-xRsBV';
+const STAGING_API_KEY = cfg_('STAGING_API_KEY');
 
 const HRCONNECT_APP_ID = '21a28128-1649-41bd-9828-d1db01ea53ef'; 
-const HRCONNECT_API_KEY = 'V2-Zx0Wi-h3YZK-cEiid-7mrnk-yjXPc-J9GAH-aW3NM-eaq4X';
+const HRCONNECT_API_KEY = cfg_('HRCONNECT_API_KEY');
 
 //XC PROD
 const XC_APP_ID = 'd133ff70-94a4-4fc9-8ea9-5fcbe8f81f4f';
-const XC_API_KEY = 'V2-rumFG-7tgt8-VCiPD-9wVrq-StLWm-mRprs-VDuzI-ijdmi';
+const XC_API_KEY = cfg_('XC_API_KEY');
 
-//xc dev fast
-//const XC_APP_ID = 'ad94286c-7188-46ad-b5e9-0af3deab77a4';
-//const XC_API_KEY = 'V2-XE8Fe-Mx6EJ-toAPH-wFxri-J379n-P4hle-DlG6M-1YH4M';
 
 const MASTERLIST_APP_ID = XC_APP_ID;
 const MASTERLIST_API_KEY = XC_API_KEY;
 const MASTERLIST_TABLE = 'MASTERLIST';
-const MASTERLIST_IMAGE_CACHE_PREFIX = 'emp_img_v8_';
+const MASTERLIST_IMAGE_CACHE_PREFIX = 'emp_img_v10_';
 const MASTERLIST_IMAGE_CACHE_TTL_SECONDS = 300; // 5 minutes
 
 const STAGING_DESTINATIONS = {
@@ -217,37 +219,7 @@ function buildAttachmentUrl_(relativePath) {
 
 function appSheetRequest_(tableName, action, rows, properties) {
   const config = getAppSheetConfig_();
-  const url = getAppSheetUrl_(tableName);
-
-  const payload = {
-    Action: action,
-    Properties: Object.assign({ Locale: 'en-US', Timezone: 'Asia/Manila' }, properties || {}),
-    Rows: rows || []
-  };
-
-  const options = {
-    method: 'post',
-    contentType: 'application/json',
-    headers: { 'ApplicationAccessKey': config.apiKey },
-    payload: JSON.stringify(payload),
-    muteHttpExceptions: true
-  };
-
-  const response = UrlFetchApp.fetch(url, options);
-  const code = response.getResponseCode();
-  const text = response.getContentText();
-
-  if (code < 200 || code >= 300) {
-    throw new Error('AppSheet API error (' + code + ') on table "' + tableName + '": ' + text);
-  }
-
-  if (!text) return [];
-  try {
-    const parsed = JSON.parse(text);
-    return Array.isArray(parsed) ? parsed : (parsed.Rows || []);
-  } catch (err) {
-    throw new Error('Failed to parse AppSheet response for "' + tableName + '": ' + err.message);
-  }
+  return appSheetRequestToApp_(config.appId, config.apiKey, tableName, action, rows, properties);
 }
 
 function appSheetFind_(tableName, selector) {
@@ -382,38 +354,42 @@ function getCachedFolderIdByName_(folderName) {
 
 function findEmployeeImageBlobFromDrive_(relativePath) {
   if (!relativePath) return null;
-  const parts = relativePath.split('/');
+
+  const parts = String(relativePath).split('/').filter(function (p) { return p; });
+  if (!parts.length) return null;
   const fileName = parts[parts.length - 1];
-  const folderName = parts.length > 1 ? parts[0] : 'MASTERLIST_Images';
 
   const cache = CacheService.getScriptCache();
-  const fileIdKey = MASTERLIST_FILEID_CACHE_PREFIX + Utilities.base64EncodeWebSafe(relativePath);
+  const fileIdKey = MASTERLIST_FILEID_CACHE_PREFIX + Utilities.base64EncodeWebSafe(fileName);
   const cachedFileId = cache.get(fileIdKey);
-
   if (cachedFileId) {
     try {
       return DriveApp.getFileById(cachedFileId).getBlob();
     } catch (err) {
-      cache.remove(fileIdKey); // file moved/renamed/deleted — fall through to a fresh search
+      cache.remove(fileIdKey);
     }
   }
 
-  // Check EVERY folder with this name, not just the first one.
-  const folders = DriveApp.getFoldersByName(folderName);
-  let foundAnyFolder = false;
-  while (folders.hasNext()) {
-    foundAnyFolder = true;
-    const files = folders.next().getFilesByName(fileName);
-    if (files.hasNext()) {
-      const file = files.next();
-      try { cache.put(fileIdKey, file.getId(), MASTERLIST_ID_CACHE_TTL_SECONDS); } catch (err) { /* non-fatal */ }
-      return file.getBlob();
-    }
+  function hit_(file) {
+    try { cache.put(fileIdKey, file.getId(), MASTERLIST_ID_CACHE_TTL_SECONDS); } catch (e) {}
+    return file.getBlob();
   }
 
-  Logger.log(foundAnyFolder
-    ? 'File "' + fileName + '" not found in any Drive folder named "' + folderName + '".'
-    : 'No Drive folder named "' + folderName + '" is accessible to this script.');
+  // 1) FIRST: any folder named MASTERLIST_Images
+  const mlFolders = DriveApp.getFoldersByName('MASTERLIST_Images');
+  while (mlFolders.hasNext()) {
+    const files = mlFolders.next().getFilesByName(fileName);
+    if (files.hasNext()) return hit_(files.next());
+  }
+
+  // 2) SECOND: any folder named LTO-PROD (works even if only LTO-PROD is shared)
+  const ltoFolders = DriveApp.getFoldersByName('LTO-PROD');
+  while (ltoFolders.hasNext()) {
+    const files = ltoFolders.next().getFilesByName(fileName);
+    if (files.hasNext()) return hit_(files.next());
+  }
+
+  Logger.log('Image "' + fileName + '" not found in MASTERLIST_Images or appsheet/LTO-PROD (stored path: ' + relativePath + ').');
   return null;
 }
 
@@ -517,7 +493,7 @@ function doGet(e) {
       return HtmlService.createTemplateFromFile('AccessDenied')
         .evaluate()
         .setTitle('Access Denied')
-        .addMetaTag('viewport', 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no')
+        .addMetaTag('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover')
         .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
     }
     bootAuth = auth;
@@ -530,7 +506,7 @@ function doGet(e) {
   return indexTpl
     .evaluate()
     .setTitle('Approval Dashboard')
-    .addMetaTag('viewport', 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover')
     .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
     .setFaviconUrl('https://www.gstatic.com/images/branding/product/1x/apps_script_48dp.png');
 }
@@ -732,6 +708,82 @@ function signOut(sessionToken) {
 // APPROVAL DATA
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// VIEW AS (support / testing) — READ-ONLY impersonation
+//
+// Lets an allow-listed person see the requests assigned to another approver.
+//   * Enable by listing emails in Script Properties -> IMPERSONATOR_EMAILS
+//     (comma-separated). Empty / missing = feature OFF for everyone.
+//   * The caller must ALSO be a normal authorized manager (resolveAuth_).
+//   * fetchApprovalData / fetchNotifications / updateApprovalStatus /
+//     submitDecisionsBatch accept an optional viewAsEmail; each re-checks the
+//     allow-list on every call.
+//   * ACTIONS ARE ALLOWED by default. Set Script Property
+//     IMPERSONATION_READ_ONLY=true to make View as strictly read-only
+//     (enforced here on the server, not just hidden in the UI).
+//   * Decisions made while impersonating are audited as
+//     "<your name> on behalf of <their name>" with YOUR email as ActorEmail.
+// ---------------------------------------------------------------------------
+
+const VIEW_AS_EMAIL_RE_ = /^[^\s@"'\\<>,;]+@[^\s@"'\\<>,;]+\.[^\s@"'\\<>,;]+$/;
+
+function getImpersonators_() {
+  return cfg_('IMPERSONATOR_EMAILS').split(/[,;\s]+/)
+    .map(function (s) { return s.trim().toLowerCase(); })
+    .filter(Boolean);
+}
+
+function canImpersonate_(auth) {
+  return !!(auth && auth.authorized && auth.email &&
+            getImpersonators_().indexOf(auth.email.trim().toLowerCase()) !== -1);
+}
+
+/**
+ * Returns { email, viewAs } — the email whose queue should be read.
+ * No viewAsEmail (or your own email) => normal behaviour, zero extra checks.
+ */
+function resolveEffectiveEmail_(auth, viewAsEmail) {
+  const own = auth.email.trim().toLowerCase();
+  const raw = (viewAsEmail || '').toString().trim().toLowerCase();
+  if (!raw || raw === own) return { email: own, viewAs: false };
+  if (!canImpersonate_(auth)) throw new Error('View as is not enabled for your account.');
+  if (raw.length > 254 || !VIEW_AS_EMAIL_RE_.test(raw)) throw new Error('Enter a valid email address.');
+  return { email: raw, viewAs: true };
+}
+
+function isImpersonationReadOnly_() {
+  return ['true', '1', 'yes'].indexOf(cfg_('IMPERSONATION_READ_ONLY').trim().toLowerCase()) !== -1;
+}
+
+function managerNameByEmail_(email) {
+  try {
+    const target = (email || '').toString().trim().toLowerCase();
+    const m = getManagersCached_().find(function (x) {
+      return (x.Email || x.email || '').toString().trim().toLowerCase() === target;
+    });
+    return m ? (m.Name || m.name || '') : '';
+  } catch (err) { return ''; }
+}
+
+/** Client calls this once after sign-in to decide whether to show the View as button. */
+function getViewAsOptions(sessionToken) {
+  const auth = resolveAuth_(sessionToken);
+  if (!auth.authorized || !canImpersonate_(auth)) return { allowed: false };
+  let targets = [];
+  try {
+    targets = getManagersCached_().map(function (m) {
+      return {
+        email: (m.Email || m.email || '').toString().trim().toLowerCase(),
+        name: (m.Name || m.name || '').toString(),
+        role: (m.Role || m.role || '').toString()
+      };
+    }).filter(function (t) { return t.email; });
+  } catch (err) {
+    Logger.log('getViewAsOptions: manager list unavailable (typed emails still work): ' + err.message);
+  }
+  return { allowed: true, readOnly: isImpersonationReadOnly_(), targets: targets };
+}
+
 /** Builds the CacheService key for one approver's fetchApprovalData() result. */
 function approvalDataCacheKey_(emailLower) {
   return APPROVAL_DATA_CACHE_PREFIX + Utilities.base64EncodeWebSafe(emailLower);
@@ -774,12 +826,17 @@ function invalidateApprovalDataCache_(email) {
  * @param {string} sessionToken
  * @param {boolean} [forceRefresh]
  */
-function fetchApprovalData(sessionToken, forceRefresh) {
+function fetchApprovalData(sessionToken, forceRefresh, viewAsEmail) {
   const auth = resolveAuth_(sessionToken);
   if (!auth.authorized) throw new Error(auth.reason || 'Unauthorized');
 
-  const emailLower = auth.email.trim().toLowerCase();
-  const safeEmail = auth.email.trim().replace(/"/g, '\\"');
+  // NEW: optional read-only "view as". Without viewAsEmail this is exactly the old behaviour.
+  const eff = resolveEffectiveEmail_(auth, viewAsEmail);
+  if (eff.viewAs && forceRefresh) {
+    Logger.log('[VIEW_AS] ' + auth.email + ' viewing queue of ' + eff.email);
+  }
+  const emailLower = eff.email;
+  const safeEmail = eff.email.replace(/"/g, '\\"');
   const cache = CacheService.getScriptCache();
   const cacheKey = approvalDataCacheKey_(emailLower);
 
@@ -854,6 +911,9 @@ function saveDecisionAttachment_(attachmentData) {
   if (!attachmentData || !attachmentData.base64) return '';
 
   const bytes = Utilities.base64Decode(attachmentData.base64);
+  if (bytes.length > 5 * 1024 * 1024) {
+    throw new Error('Attachment exceeds 5 MB.');
+  }
   const blob = Utilities.newBlob(
     bytes,
     attachmentData.mimeType || 'application/octet-stream',
@@ -893,9 +953,19 @@ function saveDecisionAttachment_(attachmentData) {
  *        parameter here purely so the client can pass everything it has in
  *        one place; omitting it is harmless.
  */
-function updateApprovalStatus(requestId, action, attachmentData, sessionToken, uid, comment) {
+function updateApprovalStatus(requestId, action, attachmentData, sessionToken, uid, comment, viewAsEmail) {
   const auth = resolveAuth_(sessionToken);
   if (!auth.authorized) throw new Error(auth.reason || 'Unauthorized');
+
+  // NEW: optional "View as" - act on behalf of another approver (allow-listed users only).
+  const eff = resolveEffectiveEmail_(auth, viewAsEmail);
+  if (eff.viewAs && isImpersonationReadOnly_()) {
+    throw new Error('View as is read-only. Exit View as to take action.');
+  }
+  const actorName = eff.viewAs
+    ? (auth.name + ' on behalf of ' + (managerNameByEmail_(eff.email) || eff.email))
+    : auth.name;
+  if (eff.viewAs) Logger.log('[VIEW_AS] ' + auth.email + ' ' + action + ' ' + requestId + ' on behalf of ' + eff.email);
 
   if (action !== 'Approved' && action !== 'Rejected') {
     throw new Error('Unsupported action: ' + action);
@@ -905,8 +975,32 @@ function updateApprovalStatus(requestId, action, attachmentData, sessionToken, u
   if (!row) throw new Error('Request ' + requestId + ' was not found.');
 
   const rowApprover = (row.AprEmail || '').toString().trim().toLowerCase();
-  if (rowApprover !== auth.email.trim().toLowerCase()) {
+  if (rowApprover !== eff.email) {
     throw new Error('You are not the assigned approver for this request.');
+  }
+
+  const jobUid = uid || row.uid || row.Uid || '';
+  const jobKey = outboxKey_(jobUid, requestId, action);
+
+  // ---- NEW: status guard (idempotent retries, no silent flips) ----
+  const current = String(row.Status || 'Pending').trim().toLowerCase();
+  if (current === action.toLowerCase()) {
+    // A retry of a decision that already landed. Do NOT re-write, re-upload or
+    // re-queue: if the outbox job still exists the client will process it,
+    // otherwise audit + staging already completed.
+    const stillQueued = !!PropertiesService.getScriptProperties().getProperty(jobKey);
+    invalidateApprovalDataCache_(eff.email);
+    if (eff.viewAs) invalidateApprovalDataCache_(auth.email);
+    return {
+      success: true, requestId: requestId, status: action,
+      actorName: actorName, actorEmail: auth.email,
+      uid: row.uid || row.Uid || uid || '',
+      decisionAttachmentUrl: '', attachmentError: '',
+      jobKey: stillQueued ? jobKey : '', alreadyApplied: true
+    };
+  }
+  if (current !== 'pending') {
+    throw new Error('This request is already ' + row.Status + ' and can no longer be changed.');
   }
 
   const keyField = detectRowKeyField_(row);
@@ -923,32 +1017,28 @@ function updateApprovalStatus(requestId, action, attachmentData, sessionToken, u
   updatePayload['RequestID'] = requestId;
   updatePayload['Status'] = action;
 
+  // ---- Attachment (best effort, but NOT silent any more) ----
   let decisionAttachmentUrl = '';
+  let attachmentError = '';
   if (attachmentData && attachmentData.base64) {
     try {
       decisionAttachmentUrl = saveDecisionAttachment_(attachmentData) || '';
-      Logger.log('Upload OK: ' + decisionAttachmentUrl);
     } catch (err) {
-      Logger.log('Decision attachment upload FAILED: ' + err.message + ' | stack: ' + err.stack);
+      attachmentError = String((err && err.message) || err);
+      Logger.log('Decision attachment upload FAILED: ' + attachmentError);
     }
-  } else {
-    Logger.log('attachmentData missing or has no base64.');
   }
 
   appSheetEdit_(TABLES.APPROVALS, [updatePayload]);
+  invalidateApprovalDataCache_(eff.email);
+    if (eff.viewAs) invalidateApprovalDataCache_(auth.email);
 
-  invalidateApprovalDataCache_(auth.email);
-
-  // DURABILITY: record the follow-up work (audit + staging) on the SERVER
-  // before returning, so closing the browser can no longer lose it.
-  // If this throws, the client sees a failure and retries; the Edit above is
-  // idempotent and enqueueOutboxJob_ de-duplicates.
-  const jobKey = enqueueOutboxJob_({
+  enqueueOutboxJob_({
     requestId: requestId,
     action: action,
     comment: String(comment || '').substring(0, OUTBOX_MAX_COMMENT_CHARS),
-    uid: uid || row.uid || row.Uid || '',
-    actorName: auth.name,
+    uid: jobUid,
+    actorName: actorName,
     actorEmail: auth.email,
     attachmentUrl: decisionAttachmentUrl,
     appSource: row.AppSource || '',
@@ -964,10 +1054,11 @@ function updateApprovalStatus(requestId, action, attachmentData, sessionToken, u
     success: true,
     requestId: requestId,
     status: action,
-    actorName: auth.name,
+    actorName: actorName,
     actorEmail: auth.email,
     uid: row.uid || row.Uid || uid || '',
     decisionAttachmentUrl: decisionAttachmentUrl,
+    attachmentError: attachmentError,
     jobKey: jobKey
   };
 }
@@ -1047,7 +1138,10 @@ function sendStatusToExternalApp(appSource, requestId, action, comment, actorEma
     al_attachment: decisionAttachmentUrl || buildAttachmentUrl_(row.attachment) || ''
   };
 
-  return appSheetRequestToApp_(destination.appId, destination.apiKey, destination.tableName, 'Add', [rowData]);
+  const added = appSheetRequestToApp_(destination.appId, destination.apiKey, destination.tableName, 'Add', [rowData]);
+  Logger.log('[STAGING] Add -> ' + destination.tableName + ' RequestID=' + requestId + ' Status=' + action +
+    ' | response rows: ' + (added ? added.length : 0) + ' ' + JSON.stringify(added).substring(0, 400));
+  return added;
 }
 
 /**
@@ -1265,6 +1359,126 @@ function installOutboxSweeper() {
   ScriptApp.newTrigger('sweepOutbox').timeBased().everyMinutes(1).create();
 }
 
+/**
+ * RUN FROM THE EDITOR (select checkConfig -> Run -> View > Logs / Execution log).
+ * Shows which Script Properties are set (never prints a key), tests every
+ * AppSheet destination with a harmless read, and reports the outbox + sweeper state.
+ * Use it when decisions save but do not show up in a destination AppSheet app.
+ */
+function checkConfig() {
+  const out = [];
+  ['APPSHEET_APP_ID', 'APPSHEET_API_KEY', 'STAGING_API_KEY', 'HRCONNECT_API_KEY', 'XC_API_KEY'].forEach(function (n) {
+    const v = cfg_(n);
+    out.push((v ? 'OK       ' : 'MISSING  ') + n + (v ? '  (length ' + v.length + ')' : '  <- add it in Project Settings > Script Properties, exact spelling'));
+  });
+
+  try {
+    appSheetFind_(TABLES.APPROVALS, 'Filter(' + TABLES.APPROVALS + ', FALSE)');
+    out.push('OK       main app, table ' + TABLES.APPROVALS);
+  } catch (err) { out.push('FAIL     main app, table ' + TABLES.APPROVALS + ': ' + String(err.message).substring(0, 300)); }
+
+  const seen = {};
+  Object.keys(STAGING_DESTINATIONS).forEach(function (src) {
+    const d = STAGING_DESTINATIONS[src];
+    const k = d.appId + '|' + d.tableName;
+    if (seen[k]) { seen[k].push(src); return; }
+    seen[k] = [src];
+    try {
+      appSheetRequestToApp_(d.appId, d.apiKey, d.tableName, 'Find', [], { Selector: 'Filter(' + d.tableName + ', FALSE)' });
+      out.push('OK       ' + d.tableName + '  (app ' + d.appId.substring(0, 8) + '...)');
+    } catch (err) {
+      out.push('FAIL     ' + d.tableName + '  (app ' + d.appId.substring(0, 8) + '...): ' + String(err.message).substring(0, 300));
+    }
+  });
+
+  const props = PropertiesService.getScriptProperties().getProperties();
+  const jobs = Object.keys(props).filter(function (k) { return k.indexOf(OUTBOX_PREFIX) === 0; });
+  out.push('');
+  out.push('Outbox jobs waiting: ' + jobs.length + (jobs.length ? '  (run inspectOutbox to see each lastError)' : ''));
+  const sweeper = ScriptApp.getProjectTriggers().some(function (t) { return t.getHandlerFunction() === 'sweepOutbox'; });
+  out.push(sweeper ? 'OK       1-minute sweeper trigger is installed'
+                   : 'MISSING  sweeper trigger -> run installOutboxSweeper once, otherwise failed syncs are never retried');
+  const text = out.join('\n');
+  Logger.log(text);
+  return text;
+}
+
+/**
+ * RUN FROM THE EDITOR after you approve/reject a request:
+ *   edit the line below to a real RequestID, or run traceDecision('XC2611030081') from a wrapper.
+ * Shows, for that request: its CentralizedApproval row(s), which staging table it routes to
+ * (or that none is configured), whether the staging row exists, and its auditLogs rows.
+ */
+function traceDecisionDemo() { return traceDecision('LV2612048467'); }
+
+function traceDecision(requestId) {
+  const out = [];
+  const safe = String(requestId || '').replace(/"/g, '\\"');
+  const clip = function (v) { return String(v === undefined || v === null ? '' : v).substring(0, 60); };
+  try {
+    const rows = appSheetFind_(TABLES.APPROVALS, 'Filter(' + TABLES.APPROVALS + ', [RequestID]="' + safe + '")');
+    out.push('CentralizedApproval rows for ' + requestId + ': ' + rows.length);
+    rows.forEach(function (r) {
+      const src = r.AppSource || '';
+      const dest = resolveStagingDestination_(src);
+      out.push('  uid=' + clip(r.uid || r.Uid) + '  AppSource="' + src + '"  Status=' + clip(r.Status) + '  AprEmail=' + clip(r.AprEmail));
+      if (!dest) {
+        out.push('  -> NO staging destination for AppSource "' + src + '": the copy is SKIPPED by design (add it to STAGING_DESTINATIONS if it should sync).');
+        return;
+      }
+      out.push('  -> routes to ' + dest.tableName + ' (app ' + dest.appId.substring(0, 8) + '...)');
+      try {
+        const st = appSheetRequestToApp_(dest.appId, dest.apiKey, dest.tableName, 'Find', [],
+          { Selector: 'Filter(' + dest.tableName + ', [RequestID]="' + safe + '")' });
+        out.push('  -> rows in ' + dest.tableName + ': ' + st.length);
+        st.forEach(function (s) { out.push('       Status=' + clip(s.Status) + '  al_comment="' + clip(s.al_comment) + '"  aprEmail=' + clip(s.aprEmail)); });
+      } catch (err) { out.push('  -> could not read ' + dest.tableName + ': ' + String(err.message).substring(0, 250)); }
+    });
+  } catch (err) { out.push('Could not read CentralizedApproval: ' + String(err.message).substring(0, 250)); }
+  try {
+    const logs = appSheetFind_(TABLES.AUDIT_LOGS, 'Filter(' + TABLES.AUDIT_LOGS + ', [RequestID]="' + safe + '")');
+    out.push('auditLogs rows: ' + logs.length);
+    logs.forEach(function (l) { out.push('  ' + clip(l.Action) + ' by ' + clip(l.ActorName) + ' <' + clip(l.ActorEmail) + '> at ' + clip(l.Timestamp)); });
+  } catch (err) { out.push('Could not read auditLogs: ' + String(err.message).substring(0, 250)); }
+  const text = out.join('\n');
+  Logger.log(text);
+  return text;
+}
+
+/**
+ * RUN FROM THE EDITOR: edit probeRequestDemo with a RequestID.
+ * Prints the CentralizedApproval row (all columns), the key column the script edits by,
+ * and the destination staging table's columns, total rows and latest rows.
+ */
+function probeRequestDemo() { return probeRequest('JO2612071764'); }
+
+function probeRequest(requestId) {
+  const out = [];
+  const safe = String(requestId || '').replace(/"/g, '\\"');
+  const clip = function (v) { return String(v === undefined || v === null ? '' : v).substring(0, 50); };
+  const rows = appSheetFind_(TABLES.APPROVALS, 'Filter(' + TABLES.APPROVALS + ', [RequestID]="' + safe + '")');
+  rows.forEach(function (r) {
+    out.push('CentralizedApproval row  (key column the script edits by: ' + detectRowKeyField_(r) + ')');
+    Object.keys(r).forEach(function (k) { out.push('   ' + k + ' = ' + clip(r[k])); });
+    const dest = resolveStagingDestination_(r.AppSource || '');
+    if (!dest) { out.push('No staging destination for AppSource ' + r.AppSource); return; }
+    try {
+      const all = appSheetRequestToApp_(dest.appId, dest.apiKey, dest.tableName, 'Find', [], { Selector: 'Filter(' + dest.tableName + ', TRUE)' });
+      out.push('');
+      out.push(dest.tableName + ': ' + all.length + ' rows in total');
+      if (all.length) {
+        out.push('   columns: ' + Object.keys(all[0]).join(', '));
+        all.slice(-3).forEach(function (s) { out.push('   latest: uid=' + clip(s.uid) + ' RequestID=' + clip(s.RequestID) + ' Status=' + clip(s.Status) + ' AppSource=' + clip(s.AppSource)); });
+      } else {
+        out.push('   (table is empty: either nothing is arriving, or a bot deletes rows after processing)');
+      }
+    } catch (err) { out.push('Could not read ' + dest.tableName + ': ' + String(err.message).substring(0, 250)); }
+  });
+  const text = out.join('\n');
+  Logger.log(text);
+  return text;
+}
+
 /** Diagnostic: run from the editor to see anything stuck. */
 function inspectOutbox() {
   const all = PropertiesService.getScriptProperties().getProperties();
@@ -1280,7 +1494,7 @@ function inspectOutbox() {
  *
  * decisions: [{requestId, uid, action, comment, attachmentData}]
  */
-function submitDecisionsBatch(decisions, sessionToken) {
+function submitDecisionsBatch(decisions, sessionToken, viewAsEmail) {
   const auth = resolveAuth_(sessionToken);
   if (!auth.authorized) throw new Error(auth.reason || 'Unauthorized');
   if (!Array.isArray(decisions) || !decisions.length) return [];
@@ -1289,10 +1503,11 @@ function submitDecisionsBatch(decisions, sessionToken) {
   decisions.forEach(function (d) {
     try {
       const r = updateApprovalStatus(
-        d.requestId, d.action, d.attachmentData || null, sessionToken, d.uid, d.comment
+        d.requestId, d.action, d.attachmentData || null, sessionToken, d.uid, d.comment, viewAsEmail
       );
       results.push({ ok: true, requestId: d.requestId, uid: r.uid, status: r.status,
-                     decisionAttachmentUrl: r.decisionAttachmentUrl, jobKey: r.jobKey });
+                     decisionAttachmentUrl: r.decisionAttachmentUrl, jobKey: r.jobKey,
+                     attachmentError: r.attachmentError || '', alreadyApplied: !!r.alreadyApplied });
     } catch (err) {
       results.push({ ok: false, requestId: d.requestId, uid: d.uid || '',
                      error: String((err && err.message) || err) });
@@ -1326,12 +1541,36 @@ function processOutboxJobs(jobKeys, sessionToken) {
   return out;
 }
 
-/** Requests created within the last 24h, or still Pending, for the notification bell. */
-function fetchNotifications(sessionToken) {
+/**
+ * Called by the Sync button. Runs the e-signature sync now instead of waiting for the
+ * 5-minute trigger. Needs a signed-in approver, and runs at most once per 30 seconds
+ * per user so repeated clicks don't hammer Gmail or AppSheet.
+ */
+function syncEsignNow(sessionToken) {
   const auth = resolveAuth_(sessionToken);
   if (!auth.authorized) throw new Error(auth.reason || 'Unauthorized');
 
-  const rows = fetchApprovalData(sessionToken);
+  const cache = CacheService.getScriptCache();
+  const key = 'esign_sync_now_' + Utilities.base64EncodeWebSafe(auth.email.trim().toLowerCase());
+  if (cache.get(key)) return { ran: false, reason: 'throttled' };
+  cache.put(key, '1', 30);
+
+  try {
+    syncEsignRequests();   // takes its own lock; skips quietly if the trigger is running
+  } catch (err) {
+    Logger.log('syncEsignNow failed: ' + err.message);
+    return { ran: false, reason: 'error' };
+  }
+  invalidateApprovalDataCache_(auth.email);
+  return { ran: true };
+}
+
+/** Requests created within the last 24h, or still Pending, for the notification bell. */
+function fetchNotifications(sessionToken, viewAsEmail) {
+  const auth = resolveAuth_(sessionToken);
+  if (!auth.authorized) throw new Error(auth.reason || 'Unauthorized');
+
+  const rows = fetchApprovalData(sessionToken, false, viewAsEmail);
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
 
   return rows
@@ -1350,7 +1589,15 @@ function fetchAuditTrail(requestId, sessionToken) {
   if (!auth.authorized) throw new Error(auth.reason || 'Unauthorized');
   if (!requestId) return [];
 
-  const rows = appSheetFind_(TABLES.AUDIT_LOGS);
+  let rows;
+  try {
+    const safeId = String(requestId).replace(/"/g, '\\"');
+    rows = appSheetFind_(TABLES.AUDIT_LOGS,
+      'Filter(' + TABLES.AUDIT_LOGS + ', [RequestID]="' + safeId + '")');
+  } catch (err) {
+    Logger.log('Selector-based fetchAuditTrail failed, falling back: ' + err.message);
+    rows = appSheetFind_(TABLES.AUDIT_LOGS);
+  }
 
   return rows
     .filter(function (r) { return (r.RequestID || '') === requestId; })
@@ -1364,7 +1611,6 @@ function fetchAuditTrail(requestId, sessionToken) {
         Attachment: r.Attachment || ''
       };
     })
-
     .sort(function (a, b) { return new Date(b.Timestamp).getTime() - new Date(a.Timestamp).getTime(); });
 }
 
@@ -1417,11 +1663,6 @@ function inspectAuditLogsRows() {
   }
 }
 
-function clearEmployeeImageCache() {
-  CacheService.getScriptCache().removeAll(
-    Object.keys(PropertiesService.getScriptProperties().getProperties())
-  );
-}
 
 function testEmployeeImageLookup() {
   const employeeNo = 'RERI-1426'; // use a real Emp No from your table
@@ -1464,7 +1705,7 @@ function testEmployeeImageFromDrive() {
 }
 
 function diagnoseEmployeePhoto() {
-  const employeeNo = 'RERI-1426'; // swap for a real Emp No you're testing with
+  const employeeNo = 'RERI-0013'; // swap for a real Emp No you're testing with
   
   Logger.log('--- Step 1: Find row in MASTERLIST ---');
   try {
@@ -1493,21 +1734,25 @@ function diagnoseEmployeePhoto() {
   }
 }
 
-// Fetch one request at a time (fast, even with thousands of emails)
-function getRequest(index) {
-  const threads = GmailApp.search('label:requests', index, 1); // start, max
-  if (!threads.length) return null;
-  const t = threads[0];
-  const m = t.getMessages()[0];
-  return {
-    subject: t.getFirstMessageSubject(),
-    from: m.getFrom(),
-    date: m.getDate().toString(),
-    body: m.getPlainBody().slice(0, 2000)
-  };
-}
+function findImageEverywhere() {
+  const empNo = 'RERI-0013';
+  Logger.log('Script runs as: ' + Session.getEffectiveUser().getEmail());
 
-function getTotalCount() {
-  // search() returns max 500 per call; loop if you expect more
-  return GmailApp.search('label:requests', 0, 500).length;
+  // 1) Does the account see ANY folder named LTO-PROD or appsheet?
+  ['LTO-PROD', 'appsheet', 'MASTERLIST_Images'].forEach(function (name) {
+    const it = DriveApp.getFoldersByName(name);
+    let c = 0;
+    while (it.hasNext()) { const f = it.next(); c++; Logger.log('Folder "' + name + '" visible | id: ' + f.getId() + ' | owner: ' + f.getOwner().getEmail()); }
+    if (!c) Logger.log('Folder "' + name + '": NOT visible to this account');
+  });
+
+  // 2) Any file for this employee, under any name
+  const it = DriveApp.searchFiles('title contains "' + empNo + '"');
+  let n = 0;
+  while (it.hasNext() && n < 10) {
+    const f = it.next();
+    Logger.log('File: ' + f.getName() + ' | id: ' + f.getId());
+    n++;
+  }
+  if (!n) Logger.log('No file containing "' + empNo + '" is visible to this account.');
 }

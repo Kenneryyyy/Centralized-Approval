@@ -13,13 +13,17 @@
  *                                                   approver who has pending items
  *    createDailyReminderTrigger() / createWeeklyReminderTrigger()
  *    deleteReminderTriggers()
+ *
+ *  NOTE: the email HTML must never contain hidden elements (display:none,
+ *  visibility:hidden, 0/1px text). Gmail's phishing checks flag them. Run
+ *  testEmailHasNoHiddenText() after any template change.
  * ============================================================================
  */
 
 const REMINDER_CONFIG = {
   SUBJECT_PREFIX: '[Reminder] Pending Requests | ',
   SENDER_NAME: 'Approval Dashboard',
-  SENDER_EMAIL: 'Approval-noreply@ravago.com.ph',  // must be a verified "Send mail as" alias of the account that owns the trigger
+  SENDER_EMAIL: 'approvaldb-notif@ravago.com.ph',  // must be a verified "Send mail as" alias of the account that owns the trigger
   TIMEZONE: 'Asia/Manila',
   MAX_ROWS_IN_EMAIL: 50,          // keeps the email light; remainder is summarized
   TRIGGER_HOUR: 8                 // 8 AM in TIMEZONE
@@ -291,7 +295,8 @@ function buildRequestCardHtml_(r) {
               '<tr><td style="padding:8px 14px;">' + detailsHtml + '</td></tr>' +
             '</table>' +
           '</td></tr>'
-        : '<tr><td colspan="2" style="padding:0 0 4px;font-size:1px;line-height:1px;">&nbsp;</td></tr>') +
+        // Spacer row: plain empty cell with a real height (no tiny/hidden text).
+        : '<tr><td colspan="2" height="8" style="height:8px;padding:0;"></td></tr>') +
 
     '</table>' +
   '</td></tr>';
@@ -300,6 +305,8 @@ function buildRequestCardHtml_(r) {
 /**
  * Summary table: one row per request. Metadata only (no DetailsJSON, no Reason).
  * Email-safe: nested tables, inline CSS, bgcolor attributes, no flex/grid.
+ * Contains NO hidden elements (the old display:none "mlabel" spans were removed
+ * because Gmail flags repeated hidden text as a phishing signal).
  */
 function buildRequestsTableHtml_(rows) {
   const FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
@@ -312,13 +319,13 @@ function buildRequestsTableHtml_(rows) {
 
     return '<tr class="row" bgcolor="' + bg + '" style="background:' + bg + ';">' +
       '<td style="' + td + '">' +
-        '<span class="mlabel" style="display:none;">Request ID</span><span class="rid" style="font-family:Consolas,Menlo,monospace;font-weight:700;">' + reminderEscape_(r.RequestID) + '</span>' +
+        '<span class="rid" style="font-family:Consolas,Menlo,monospace;font-weight:700;">' + reminderEscape_(r.RequestID) + '</span>' +
         '<br><span style="font-size:12px;color:#6b7079;">' + reminderEscape_(getAppSourceLabel_(r.AppSource)) + '</span>' +
       '</td>' +
-      '<td style="' + td + '"><span class="mlabel" style="display:none;">Requester</span>' + reminderEscape_(r.RequesterName || '') + '</td>' +
-      '<td style="' + td + '"><span class="mlabel" style="display:none;">Request Date</span>' + formatCreatedAtLong_(r.CreatedAt) + '</td>' +
+      '<td style="' + td + '">' + reminderEscape_(r.RequesterName || '') + '</td>' +
+      '<td style="' + td + '">' + formatCreatedAtLong_(r.CreatedAt) + '</td>' +
       '<td style="' + td + '">' +
-        '<span class="mlabel" style="display:none;">Status</span><span class="pill" style="display:inline-block;white-space:nowrap;background:#fef3c7;color:#b45309;font-size:12px;font-weight:700;padding:3px 10px;border-radius:999px;">' + reminderEscape_(status) + '</span>' +
+        '<span class="pill" style="display:inline-block;white-space:nowrap;background:#fef3c7;color:#b45309;font-size:12px;font-weight:700;padding:3px 10px;border-radius:999px;">' + reminderEscape_(status) + '</span>' +
       '</td>' +
     '</tr>';
   }).join('');
@@ -516,4 +523,29 @@ function testParseDetailsSafe() {
   ].forEach(function (s) {
     Logger.log('%s  ->  %s', s, JSON.stringify(parseDetailsSafe_(s)));
   });
+}
+
+/**
+ * Run (▶) after ANY template change. Builds the email from sample data (no email sent,
+ * no AppSheet call) and fails loudly if it contains hidden-text patterns Gmail flags.
+ */
+function testEmailHasNoHiddenText() {
+  const sample = [{
+    RequestID: 'TEST-0001', AppSource: 'JOB', RequesterName: 'Test User',
+    CreatedAt: new Date().toISOString(), Status: 'Pending', Description: 'Sample',
+    DetailsJSON: '{"Item":"Laptop"}'
+  }];
+  const outputs = {
+    'reminder email': buildReminderHtml_(sample, 'Test'),
+    'request card': '<table>' + buildRequestCardHtml_(sample[0]) + '</table>'
+  };
+  const hiddenPattern = /display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*[01](?:px)?\s*[;"']|opacity\s*:\s*0\s*[;"']|max-height\s*:\s*0/i;
+
+  let bad = false;
+  Object.keys(outputs).forEach(function (name) {
+    const m = outputs[name].match(hiddenPattern);
+    if (m) { bad = true; Logger.log('FAIL (' + name + '): found "' + m[0] + '"'); }
+    else { Logger.log('OK (' + name + '): no hidden-text patterns.'); }
+  });
+  if (bad) throw new Error('Hidden-text pattern found. Gmail may show a suspicious-email banner.');
 }

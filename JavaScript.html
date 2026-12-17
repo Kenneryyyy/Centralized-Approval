@@ -17,6 +17,16 @@
   const SPLASH_STARTED_AT = Date.now();    // measured from script start, so slow page loads don't add extra wait
   const MOBILE_BREAKPOINT = 860;
   const SIGN_OFF_APP_SOURCES = ['XCLB'];
+
+  // Which AppSource + decision combinations may carry an attachment.
+  // Sign Off is submitted as 'Approved', so list 'Approved' for it.
+  const ATTACHMENT_RULES = {
+    XCLB: ['Approved', 'Rejected']
+    // e.g. LEAVE: ['Approved']
+  };
+  const DECISION_MAX_FILE_BYTES = 5 * 1024 * 1024;
+  const DECISION_ALLOWED_FILE_RE = /\.(png|jpe?g|gif|webp|pdf)$/i;
+  const REQUIRE_COMMENT_ON_REJECT = false; // true = force a reason on rejections
   const XC_LABEL_APP_SOURCES = ['XCLB', 'XCSB'];
   const MODULE_LABELS = {
     JOB: 'Job Order', JO: 'Job Order', OSR: 'Office Supply', AR: 'Asset Request',
@@ -24,13 +34,17 @@
     XCLB: 'Exit Clearance', XCSB: 'Exit Clearance'
   };
   const CATEGORY_CLASS_MAP = {
-    OSR: 'cat-osr', XC: 'cat-xc', JO: 'cat-jo', AR: 'cat-ar', PRF: 'cat-prf',
+    OSR: 'cat-osr', XC: 'cat-xc', JO: 'cat-jo', JOB: 'cat-jo', AR: 'cat-ar', PRF: 'cat-prf',
     LEAVE: 'cat-leave', TRAF: 'cat-traf', OBOT: 'cat-obot'
   };
 
   const state = {
     user: null,
     sessionToken: null,
+    viewAs: null,            // { email, name } while impersonating (read-only), else null
+    viewAsAllowed: false,    // server said this user may use View as
+    viewAsReadOnly: false,   // Script Property IMPERSONATION_READ_ONLY (actions allowed by default)
+    viewAsTargets: [],       // [{ email, name, role }] for the picker
     employeePhotoCache: {}, // in-memory only, cleared on page reload — avoids re-fetching photos already seen this session
     requests: [],
     filteredRequests: [],
@@ -64,7 +78,17 @@
     decisionQueue: [],       // [{ request, action, comment, attachmentData }]
     decisionInFlight: 0,     // number of decisions sent but not yet acknowledged
     decisionFlushTimer: null,
-    savingBadgeEl: null
+
+    // Data-loading safety
+    fetchSeq: 0,            // only the newest request's result is applied
+    fetchInFlight: 0,
+    fetchStartedAt: 0,      // watchdog: a call older than 45 s no longer blocks polling
+    pollFailures: 0,
+    lastSyncedAt: 0,
+    stackRendered: false,
+
+    // Typed comment / file kept until the server confirms; restored on failure or cancel
+    draftByUid: {}
   };
 
   const el = {
@@ -116,7 +140,29 @@
 
     lightboxOverlay: document.getElementById('attachment-lightbox'),
     lightboxImage: document.getElementById('lightbox-image'),
-    lightboxClose: document.getElementById('lightbox-close')
+    lightboxClose: document.getElementById('lightbox-close'),
+
+    connBanner: document.getElementById('conn-banner'),
+    connBannerText: document.getElementById('conn-banner-text'),
+    connBannerRetry: document.getElementById('conn-banner-retry'),
+    saveStatus: document.getElementById('save-status'),
+    saveStatusIcon: document.getElementById('save-status-icon'),
+    saveStatusText: document.getElementById('save-status-text'),
+
+    viewAsWrap: document.getElementById('viewas-wrap'),
+    viewAsBtn: document.getElementById('viewas-btn'),
+    viewAsPopover: document.getElementById('viewas-popover'),
+    viewAsForm: document.getElementById('viewas-form'),
+    viewAsInput: document.getElementById('viewas-input'),
+    viewAsList: document.getElementById('viewas-list'),
+    viewAsError: document.getElementById('viewas-error'),
+    viewAsCancel: document.getElementById('viewas-cancel'),
+    viewAsBanner: document.getElementById('viewas-banner'),
+    viewAsBannerName: document.getElementById('viewas-banner-name'),
+    viewAsBannerEmail: document.getElementById('viewas-banner-email'),
+    viewAsExit: document.getElementById('viewas-exit'),
+    viewAsBannerMode: document.getElementById('viewas-banner-mode'),
+    viewAsHint: document.getElementById('viewas-hint')
   };
 
   // ==========================================================================
@@ -128,6 +174,8 @@
     createHiddenFileInput();
     bindGlobalEvents();
     bindLinksPopover();
+    bindDetailActionDelegate();
+    bindViewAs();
     renderSidebarSkeleton();
     checkSession();
   }
@@ -207,6 +255,7 @@
     state.user = auth;
     state.sessionToken = auth.sessionToken || null;
     renderProfile(auth);
+    initViewAs();
 
     // Start loading immediately; only the REVEAL waits for the splash minimum.
     loadQuickLinks();
@@ -286,7 +335,7 @@
     links = links || [];
     if (!links.length) { el.quickLinksList.innerHTML = '<div class="popover-loading">No links configured</div>'; return; }
     el.quickLinksList.innerHTML = links.map(function (l) {
-      return '<a class="links-item" href="' + escapeAttr(l.url) + '" target="_blank" rel="noopener">' +
+      return '<a class="links-item" href="' + hrefAttr(l.url) + '" target="_blank" rel="noopener">' +
         linkArrowIconSvg() + '<span>' + escapeHtml(l.label) + '</span></a>';
     }).join('');
   }
@@ -296,28 +345,63 @@
   // ==========================================================================
   function loadApprovalData(opts) {
     opts = opts || {};
+
+    // Don't stack background polls behind a slow call (but a call stuck > 45 s stops blocking).
+    if (opts.silent && state.fetchInFlight > 0 && (Date.now() - state.fetchStartedAt) < 45000) {
+      if (opts.onDone) opts.onDone();
+      return;
+    }
+
+    const seq = ++state.fetchSeq;
+    state.fetchInFlight++;
+    state.fetchStartedAt = Date.now();
+
     google.script.run
-      .withSuccessHandler(function (rows) { onDataLoaded(rows, opts); if (opts.onDone) opts.onDone(); })
-      .withFailureHandler(function (err) {
-        if (!opts.silent) showToast('error', 'Sync failed: ' + (err.message || err));
+      .withSuccessHandler(function (rows) {
+        state.fetchInFlight = Math.max(0, state.fetchInFlight - 1);
+        state.pollFailures = 0;
+        state.lastSyncedAt = Date.now();
+        updateConnBanner();
+        // An older response must never overwrite a newer one.
+        if (seq === state.fetchSeq) onDataLoaded(rows, opts);
         if (opts.onDone) opts.onDone();
       })
-      .fetchApprovalData(state.sessionToken, !!opts.forceRefresh);
+      .withFailureHandler(function (err) {
+        state.fetchInFlight = Math.max(0, state.fetchInFlight - 1);
+        const msg = (err && err.message) || String(err);
+        state.pollFailures++;
+        if (!opts.silent) state.pollFailures = Math.max(state.pollFailures, 2);
+
+        if (opts.initial && !state.sidebarLoaded) renderSidebarError(msg);
+        else if (!opts.silent) showToast('error', 'Sync failed: ' + msg);
+        if (opts.onError) opts.onError(msg);
+
+        updateConnBanner();
+        if (opts.onDone) opts.onDone();
+      })
+      .fetchApprovalData(state.sessionToken, !!opts.forceRefresh, viewAsEmail_());
   }
 
   function onDataLoaded(rows, opts) {
     const incoming = rows || [];
     state.sidebarLoaded = true;
 
-    // See lockedStatusByUid's comment above: never trust a server Status for
-    // a uid this session already resolved — always show our own outcome.
+    // Keep our own outcome for decisions made this session until the server catches up,
+    // then release the lock so the server is the source of truth again.
     const merged = incoming.map(function (r) {
       const locked = state.lockedStatusByUid[r.uid];
-      return locked ? Object.assign({}, r, { Status: locked }) : r;
+      if (!locked) return r;
+      if ((r.Status || '').toLowerCase() === locked.toLowerCase()) {
+        delete state.lockedStatusByUid[r.uid];
+        return r;
+      }
+      return Object.assign({}, r, { Status: locked });
     });
 
     const previousUids = new Set(state.requests.map(function (r) { return r.uid; }));
-    const isNewData = merged.some(function (r) { return !previousUids.has(r.uid); });
+    const isNewData = merged.some(function (r) {
+      return !previousUids.has(r.uid) && (r.Status || '').toLowerCase() === 'pending';
+    });
 
     state.requests = merged;
     buildFilterPills();
@@ -334,7 +418,10 @@
 
     if (state.selectedUid) {
       const stillExists = state.requests.find(function (r) { return r.uid === state.selectedUid; });
-      if (stillExists) {
+      if (!stillExists) {
+        showToast('info', 'The request you were viewing is no longer available.');
+        performCloseDetail();
+      } else {
         const sig = computeRequestSignature(stillExists);
         if (sig !== state.lastRenderedSignature) renderDetail(stillExists);
       }
@@ -343,42 +430,80 @@
 
   function startPolling() {
     if (state.pollHandle) clearInterval(state.pollHandle);
-    state.pollHandle = setInterval(function () { loadApprovalData({ silent: true }); }, POLL_INTERVAL_MS);
+    state.pollHandle = setInterval(function () {
+      if (document.visibilityState === 'hidden') return;   // don't poll background tabs
+      loadApprovalData({ silent: true });
+    }, POLL_INTERVAL_MS);
+  }
+
+  function updateConnBanner() {
+    if (!el.connBanner) return;
+    if (state.pollFailures < 2) { el.connBanner.classList.add('hidden'); return; }
+    const ago = state.lastSyncedAt ? relativeTimeDays(new Date(state.lastSyncedAt).toISOString()) : 'never';
+    el.connBannerText.textContent =
+      (navigator.onLine === false ? 'You appear to be offline. ' : 'Can\u2019t refresh right now. ') +
+      'Showing data last synced ' + ago + '.';
+    el.connBanner.classList.remove('hidden');
+  }
+
+  function renderSidebarError(message) {
+    el.sidebarEmpty.classList.add('hidden');
+    el.requestStack.innerHTML =
+      '<div class="sidebar-error" role="alert">' +
+        '<p><b>Couldn\u2019t load your requests.</b></p>' +
+        '<p class="sidebar-error-detail">' + escapeHtml(message) + '</p>' +
+        '<button type="button" class="inline-retry" id="sidebar-retry">Try again</button>' +
+      '</div>';
+    document.getElementById('sidebar-retry').addEventListener('click', function () {
+      renderSidebarSkeleton();
+      loadApprovalData({ initial: true, forceRefresh: true });
+    });
   }
 
   // ==========================================================================
   // FILTER PILLS, SEARCH, SIDEBAR LIST
   // ==========================================================================
   function buildFilterPills() {
-    const labels = Array.from(new Set(state.requests.map(function (r) { return displayAppSource(r.AppSource); })));
-    labels.sort();
-    const pills = ['All'].concat(labels);
+    const counts = {};
+    let total = 0;
+    state.requests.forEach(function (r) {
+      if ((r.Status || '').toLowerCase() !== 'pending') return;
+      const l = displayAppSource(r.AppSource);
+      counts[l] = (counts[l] || 0) + 1;
+      total++;
+    });
+    const labels = Object.keys(counts).sort();
+    if (state.activeFilter !== 'All' && !counts[state.activeFilter]) state.activeFilter = 'All';
 
+    const scrollLeft = el.filterPills.scrollLeft;
     el.filterPills.innerHTML = '';
-    pills.forEach(function (label) {
+    [['All', total]].concat(labels.map(function (l) { return [l, counts[l]]; })).forEach(function (p) {
+      const label = p[0];
+      const active = label === state.activeFilter;
       const btn = document.createElement('button');
-      btn.className = 'pill' + (label === state.activeFilter ? ' active' : '');
-      btn.textContent = label;
+      btn.type = 'button';
+      btn.className = 'pill' + (active ? ' active' : '');
       btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.innerHTML =
+        (label === 'All' ? '' : '<span class="pill-dot ' + categoryClass(label) + '" aria-hidden="true"></span>') +
+        '<span>' + escapeHtml(label) + '</span><span class="pill-count">' + p[1] + '</span>';
       btn.addEventListener('click', function () {
         state.activeFilter = label;
-        Array.from(el.filterPills.children).forEach(function (c) { c.classList.remove('active'); });
-        btn.classList.add('active');
+        buildFilterPills();
         applyFilters();
       });
       el.filterPills.appendChild(btn);
     });
+    el.filterPills.scrollLeft = scrollLeft;
   }
 
   function bindSearchInputs() {
-    function onSearchInput(e) {
+    if (!el.sidebarSearchInput) return;
+    el.sidebarSearchInput.addEventListener('input', function (e) {
       state.searchQuery = e.target.value;
-      if (el.searchInput && e.target !== el.searchInput) el.searchInput.value = state.searchQuery;
-      if (el.sidebarSearchInput && e.target !== el.sidebarSearchInput) el.sidebarSearchInput.value = state.searchQuery;
       applyFilters();
-    }
-    if (el.searchInput) el.searchInput.addEventListener('input', onSearchInput);
-    if (el.sidebarSearchInput) el.sidebarSearchInput.addEventListener('input', onSearchInput);
+    });
   }
 
   function applyFilters() {
@@ -400,15 +525,25 @@
   }
 
   function renderRequestStack() {
+    const prevTop = el.requestStack.scrollTop;
+    const animate = !state.stackRendered;
     el.requestStack.innerHTML = '';
-    if (state.filteredRequests.length === 0) { el.sidebarEmpty.classList.remove('hidden'); return; }
+
+    if (state.filteredRequests.length === 0) {
+      const anyPending = state.requests.some(function (r) { return (r.Status || '').toLowerCase() === 'pending'; });
+      el.sidebarEmpty.textContent = anyPending
+        ? 'No requests match your filters.'
+        : 'You\u2019re all caught up \u2014 no pending requests.';
+      el.sidebarEmpty.classList.remove('hidden');
+      return;
+    }
     el.sidebarEmpty.classList.add('hidden');
 
     state.filteredRequests.forEach(function (r, i) {
       const label = displayAppSource(r.AppSource);
       const card = document.createElement('article');
-      card.className = 'req-card' + (r.uid === state.selectedUid ? ' active' : '');
-      card.style.animationDelay = Math.min(i * 18, 220) + 'ms';
+      card.className = 'req-card' + (r.uid === state.selectedUid ? ' active' : '') + (animate ? '' : ' no-anim');
+      if (animate) card.style.animationDelay = Math.min(i * 18, 220) + 'ms';
       card.tabIndex = 0;
       card.setAttribute('role', 'button');
       card.id = 'deck-card-' + r.uid;
@@ -418,20 +553,28 @@
         '<div class="req-card-body">' +
           '<div class="req-card-top">' +
             '<span class="req-card-id">' + escapeHtml(r.RequestID) + '</span>' +
-            statusPillHtml(r.Status) +
+            catChipHtml(label) +                      // list is pending-only, so category > status
           '</div>' +
           '<div class="req-card-title">' + escapeHtml(r.Title) + '</div>' +
           '<div class="req-card-sub">' +
             '<span class="req-card-meta">' + escapeHtml(cardMetaText(r)) + '</span>' +
-            '<span class="req-card-time">' + relativeTime(r.CreatedAt) + '</span>' +
+            '<span class="req-card-time' + (isStale(r.CreatedAt) ? ' is-old' : '') + '">' + relativeTimeDays(r.CreatedAt) + '</span>' +
           '</div>' +
         '</div>';
 
       card.addEventListener('click', function () { selectItem(r.uid); });
       card.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectItem(r.uid); } });
-
       el.requestStack.appendChild(card);
     });
+
+    state.stackRendered = true;
+    el.requestStack.scrollTop = prevTop;     // background refresh must not jump the list
+  }
+
+  // Waiting 3+ days → age cue turns amber (design pass).
+  function isStale(iso) {
+    const t = new Date(iso).getTime();
+    return !isNaN(t) && (Date.now() - t) > 3 * 24 * 60 * 60 * 1000;
   }
 
   function updateSidebarCount() { el.sidebarCount.textContent = String(state.filteredRequests.length); }
@@ -554,9 +697,10 @@
             //'<div class="detail-kicker">' + escapeHtml(moduleLabelFor(r.AppSource)) + ' Request</div>' +
             '<h2 class="detail-title">' + escapeHtml(r.Title) + '</h2>' +
             '<div class="detail-meta-line">' +
+              catChipHtml(label) +
               '<span class="detail-meta-id">' + escapeHtml(r.RequestID) + '</span>' +
               '<span class="dot"></span><span>' + escapeHtml(formatDateLong(r.CreatedAt)) + '</span>' +
-              '<span class="dot"></span><span>Created ' + relativeTime(r.CreatedAt) + '</span>' +
+              '<span class="dot"></span><span>Created ' + relativeTimeDays(r.CreatedAt) + '</span>' +
             '</div>' +
           '</div>' +
           statusPillHtml(r.Status, 'detail-status-pill') +
@@ -574,6 +718,7 @@
       renderRequesterCard(r);
     ensureAttachmentsSidebarCard(r);
     ensureHelpCard();
+    ensureActionRequiredCard(r);
     bindDetailEvents(r);
     updatePager();
     bindAttachmentPreviewFallback();
@@ -639,6 +784,8 @@
     const appSourceUpper = (r.AppSource || '').toString().trim().toUpperCase();
     const isXcSource = appSourceUpper === 'XCLB' || appSourceUpper === 'XCSB';
 
+    const canAct = !viewAsLocked_() && (r.Status || '').toLowerCase() === 'pending' && appSourceUpper !== 'ESIGN';
+
     function row(label, valueHtml, extraClass) {
       return '<div class="detail-row' + (extraClass ? ' ' + extraClass : '') + '">' +
         '<div class="detail-label">' + escapeHtml(label) + '</div>' +
@@ -656,6 +803,13 @@
 
     const rows = requesterRows.concat(details.map(function (d, i) {
       const isFirstPrimary = isXcSource && i === 0;
+      if ((r.AppSource || '').toString().trim().toUpperCase() === 'ESIGN' &&
+          (d.k || '').toString().trim().toLowerCase() === 'document' &&
+          /^https?:\/\//i.test(r.attachment || '')) {
+        return row(d.k,
+          '<a href="' + hrefAttr(r.attachment) + '" target="_blank" rel="noopener" style="text-decoration:underline;font-weight:600;">' +
+            escapeHtml(d.v || 'Open document') + '</a> <span style="opacity:.65;">(opens Google Docs to sign)</span>', '');
+      }
       return row(d.k, escapeHtml(d.v || '—'), isFirstPrimary ? 'is-primary' : '');
     }));
 
@@ -672,7 +826,9 @@
 
     return (
       '<div class="info-card surface-card summary-card">' +
-        '<div class="info-card-title">' + fileIconSvgSmall() + '<span>Request Summary</span></div>' +
+        '<div class="info-card-title">' + fileIconSvgSmall() + '<span>Request Summary</span><span class="spacer"></span>' +
+          (canAct ? '<button type="button" class="action-required-btn action-required-inline" data-action-required>' + alertIconSvg() + '<span>Action Required</span></button>' : '') +
+        '</div>' +
         '<div class="kv-scroll detail-list">' + rows.join('') + '</div>' +
       '</div>'
     );
@@ -804,7 +960,7 @@
     const appSourceUpper = (r.AppSource || '').toString().trim().toUpperCase();
     const existing = document.getElementById('attachments-sidebar-card');
 
-    if (appSourceUpper === 'XCLB') {
+    if (appSourceUpper === 'XCLB' || appSourceUpper === 'ESIGN') {
       if (existing) existing.remove();
       return;
     }
@@ -830,24 +986,40 @@
   // ---------------------------------------------------------------------
   function loadAuditTrail(requestId) {
     state.auditRequestId = requestId;
-    el.auditTimeline.innerHTML = '<div class="timeline-loading">Loading history…</div>';
+    el.auditTimeline.innerHTML = '<div class="timeline-loading">Loading history\u2026</div>';
     const histBody = document.getElementById('history-list-body');
-    if (histBody) histBody.innerHTML = '<div class="history-loading">Loading history…</div>';
+    if (histBody) histBody.innerHTML = '<div class="history-loading">Loading history\u2026</div>';
     const commentsBody = document.getElementById('comments-list-body');
-    if (commentsBody) commentsBody.innerHTML = '<div class="history-loading">Loading comments…</div>';
+    if (commentsBody) commentsBody.innerHTML = '<div class="history-loading">Loading comments\u2026</div>';
 
     google.script.run
-      .withSuccessHandler(function (items) { onAuditTrailLoaded(requestId, items); })
-      .withFailureHandler(function () { onAuditTrailLoaded(requestId, null); })
+      .withSuccessHandler(function (items) { onAuditTrailLoaded(requestId, items, false); })
+      .withFailureHandler(function () { onAuditTrailLoaded(requestId, null, true); })
       .fetchAuditTrail(requestId, state.sessionToken);
   }
 
-  function onAuditTrailLoaded(requestId, items) {
+  function onAuditTrailLoaded(requestId, items, failed) {
     if (state.auditRequestId !== requestId) return;
-    const r = state.requests.find(function (x) { return x.RequestID === requestId; });
+    // Use the SELECTED row — XCLB can have several rows sharing one RequestID.
+    const r = state.requests.find(function (x) { return x.uid === state.selectedUid; });
+    if (!r || r.RequestID !== requestId) return;
+
+    if (failed) { renderAuditError(requestId); return; }
     renderAuditTimeline(items, r);
     renderHistoryPanel(items);
     renderCommentsPanel(items);
+  }
+
+  function renderAuditError(requestId) {
+    const html =
+      '<div class="inline-error" role="alert"><span>Couldn\u2019t load history.</span>' +
+      '<button type="button" class="inline-retry" data-retry-audit>Retry</button></div>';
+    el.auditTimeline.innerHTML = html;
+    const h = document.getElementById('history-list-body');  if (h) h.innerHTML = html;
+    const c = document.getElementById('comments-list-body'); if (c) c.innerHTML = html;
+    document.querySelectorAll('[data-retry-audit]').forEach(function (b) {
+      b.addEventListener('click', function () { loadAuditTrail(requestId); });
+    });
   }
 
   function renderAuditTimeline(items, r) {
@@ -860,7 +1032,7 @@
         '<div class="timeline-item">' +
           '<div class="timeline-dot current">' + clockIconSvg() + '</div>' +
           '<div class="timeline-body">' +
-            '<div class="timeline-name">' + escapeHtml((state.user && state.user.name) || (r && r.AprEmail) || 'Approver') + '</div>' +
+            '<div class="timeline-name">' + escapeHtml(effectiveUserName_() || (r && r.AprEmail) || 'Approver') + '</div>' +
             '<div class="timeline-desc">Awaiting approval</div>' +
             '<div class="timeline-time">Current step</div>' +
           '</div>' +
@@ -913,7 +1085,7 @@
           '<div class="history-main">' +
             '<div class="history-line"><b>' + escapeHtml(a.ActorName || a.ActorEmail || 'Someone') + '</b> ' + escapeHtml((a.Action || '').toLowerCase()) + ' this request</div>' +
             (a.Comment ? '<div class="history-comment">' + escapeHtml(a.Comment) + '</div>' : '') +
-            (a.Attachment ? '<a class="history-comment" href="' + escapeAttr(a.Attachment) + '" target="_blank" rel="noopener">View attachment</a>' : '') +
+            (a.Attachment ? '<a class="history-comment" href="' + hrefAttr(a.Attachment) + '" target="_blank" rel="noopener">View attachment</a>' : '') +
             '<div class="history-time">' + relativeTime(a.Timestamp) + '</div>' +
           '</div>' +
         '</div>'
@@ -962,6 +1134,24 @@
         ensureQuickLinksCard();
   }
 
+  // Desktop: the Action Required button lives under Quick Links in the right column.
+  // Hidden for decided requests and for e-signature requests.
+  // The Action Required button now lives in the Request Summary header (desktop) and the
+  // bottom dock (tablet/phone); the old sidebar card is no longer used.
+  function ensureActionRequiredCard() {
+    const card = document.getElementById('action-required-card');
+    if (card) card.remove();
+  }
+
+  function bindDetailActionDelegate() {
+    el.detailContent.addEventListener('click', function (ev) {
+      const btn = ev.target.closest('[data-action-required]');
+      if (!btn) return;
+      const req = state.requests.find(function (r) { return r.uid === state.selectedUid; });
+      if (req) openDecisionModal(req);
+    });
+  }
+
   function ensureQuickLinksCard() {
     if (document.getElementById('quick-links-sidebar-card')) return;
     const card = document.createElement('div');
@@ -996,7 +1186,7 @@
     if (!list) return;
     if (!links.length) { list.innerHTML = '<div class="popover-loading">No links configured</div>'; return; }
     list.innerHTML = links.map(function (l) {
-      return '<a class="quick-link-card" href="' + escapeAttr(l.url) + '" target="_blank" rel="noopener">' +
+      return '<a class="quick-link-card" href="' + hrefAttr(l.url) + '" target="_blank" rel="noopener">' +
         '<div class="quick-link-icon">' + quickLinkIconSvg(l.icon) + '</div>' +
         '<span class="quick-link-label">' + escapeHtml(l.label) + '</span>' +
       '</a>';
@@ -1027,7 +1217,7 @@
       const icon = attachmentIconFor(r.attachment);
       const url = r.attachmentUrl || r.attachment;
       rows.push(
-        '<a class="attachment-row" href="' + escapeAttr(url) + '" target="_blank" rel="noopener">' +
+        '<a class="attachment-row" href="' + hrefAttr(url) + '" target="_blank" rel="noopener">' +
           '<div class="attachment-file-icon ' + icon.cls + '">' + icon.svg + '</div>' +
           '<div class="attachment-row-body">' +
             '<div class="attachment-row-name">' + escapeHtml(attachmentFileName(r.attachment)) + '</div>' +
@@ -1056,7 +1246,7 @@
 
   function buildAttachmentPreviewHtml(r) {
     if (!r.attachment || !isImageAttachment(r.attachment)) return '';
-    const resolved = resolveAttachmentPreviewUrl(r.attachmentUrl || r.attachment);
+    const resolved = resolveAttachmentPreviewUrl(safeUrl(r.attachmentUrl || r.attachment));
     return (
       '<div class="attachment-preview-large" data-full-src="' + escapeAttr(resolved.previewUrl) + '">' +
         '<img src="' + escapeAttr(resolved.previewUrl) + '" data-fallback-src="' + escapeAttr(resolved.fallbackUrl) + '" alt="Attachment preview" loading="lazy">' +
@@ -1099,6 +1289,8 @@
   function onFileInputChange(e) {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
+    if (!DECISION_ALLOWED_FILE_RE.test(file.name)) { showToast('error', 'Only images and PDF files are allowed.'); return; }
+    if (file.size > DECISION_MAX_FILE_BYTES) { showToast('error', 'File is too large (max ' + formatBytes(DECISION_MAX_FILE_BYTES) + ').'); return; }
     state.pendingAttachment = { uid: state.fileInputTargetUid, file: file };
     const r = state.requests.find(function (x) { return x.uid === state.fileInputTargetUid; });
     if (r) refreshAttachmentDisplays(r);
@@ -1149,29 +1341,23 @@
   // ACTION DOCK — Attach File / comment / Approve-Reject (or Sign Off)
   // ==========================================================================
   function buildActionDockHtml(r) {
-    const isPending = (r.Status || '').toLowerCase() === 'pending';
-    if (!isPending) return decidedDockHtml(r);
-
-    const appSourceUpper = (r.AppSource || '').toString().trim().toUpperCase();
-    const isSignOffOnly = SIGN_OFF_APP_SOURCES.indexOf(appSourceUpper) !== -1;
-    const attachHas = hasPendingAttachment(r.uid);
-
-    return (
-      (canAttachFile(r)
-        ? '<button type="button" class="attach-file-btn' + (attachHas ? ' has-file' : '') + '" id="attach-file-trigger">' +
-            paperclipIconSvg() + '<span id="attach-file-label">' + (attachHas ? escapeHtml(state.pendingAttachment.file.name) : 'Attach File') + '</span>' +
-          '</button>'
-        : '') +
-      '<div class="comment-input-wrap">' +
-        '<input type="text" class="comment-input" id="comment-input" maxlength="500" placeholder="Add a comment (optional)">' +
-        '<span class="comment-counter" id="comment-counter">0/500</span>' +
-      '</div>' +
-      (isSignOffOnly
-        ? '<button type="button" class="action-btn btn-signoff" id="signoff-btn">' + checkIconSvg() + '<span>Sign Off</span></button>'
-        : '<button type="button" class="action-btn btn-reject" id="reject-btn">' + xIconSvg() + '<span>Reject</span></button>' +
-          '<button type="button" class="action-btn btn-approve" id="approve-btn">' + checkIconSvg() + '<span>Approve</span></button>')
-    );
+  if (viewAsLocked_()) {
+    return '<div class="decided-banner esign-notice">' + infoIconSvg() + '<span>Read-only view of ' + escapeHtml(state.viewAs.name || state.viewAs.email) + '\u2019s requests. Actions are disabled.</span></div>';
   }
+  const isPending = (r.Status || '').toLowerCase() === 'pending';
+  if (!isPending) return decidedDockHtml(r);
+
+  const src = (r.AppSource || '').toString().trim().toUpperCase();
+  if (src === 'ESIGN') return esignDockHtml(r);
+
+  return (
+    '<div class="dock-actions dock-mobile-only">' +
+      '<button type="button" class="action-required-btn" data-action-required>' +
+        alertIconSvg() + '<span>Action Required</span>' +
+      '</button>' +
+    '</div>'
+  );
+}
 
   function decidedDockHtml(r) {
     const status = r.Status || '—';
@@ -1189,55 +1375,281 @@
     return infoIconSvg();
   }
 
-  function bindActionDockEvents(r) {
-    const attachTrigger = document.getElementById('attach-file-trigger');
-    if (attachTrigger) attachTrigger.addEventListener('click', function () { triggerAttachmentPicker(r); });
-
-    const commentEl = document.getElementById('comment-input');
-    const counterEl = document.getElementById('comment-counter');
-    if (commentEl && counterEl) commentEl.addEventListener('input', function () { counterEl.textContent = commentEl.value.length + '/500'; });
-
-    const approveBtn = document.getElementById('approve-btn');
-    const rejectBtn = document.getElementById('reject-btn');
-    const signoffBtn = document.getElementById('signoff-btn');
-    if (approveBtn) approveBtn.addEventListener('click', function () { submitDecision(r, 'Approved'); });
-    if (rejectBtn) rejectBtn.addEventListener('click', function () { submitDecision(r, 'Rejected'); });
-    if (signoffBtn) signoffBtn.addEventListener('click', function () { submitDecision(r, 'Approved'); });
+  // E-signature rows: no Approve/Reject/comment. Only a manual fallback in case Google's
+  // confirmation email is never found. Return '' instead to remove even this button.
+  function esignDockHtml(r) {
+    return '<div class="decided-banner esign-notice">' + infoIconSvg() + '<span>Sign this document in Google Docs. This request closes automatically once Google confirms it.</span></div>';
   }
+
+  function markEsignDoneClient(request) {
+    if (viewAsLocked_()) return;
+    if (state.blacklistedUids.has(request.uid)) return;
+    state.blacklistedUids.add(request.uid);
+    applyOptimisticDecision(request, 'Completed');
+    google.script.run
+      .withSuccessHandler(function () { showToast('success', 'Marked as signed.'); })
+      .withFailureHandler(function (err) { rollbackDecision({ request: request }, err); })
+      .markEsignDone(request.uid, state.sessionToken);
+  }
+
+  function bindActionDockEvents(r) {
+    Array.from(el.actionDock.querySelectorAll('[data-action-required]')).forEach(function (btn) {
+      btn.addEventListener('click', function () { openDecisionModal(r); });
+    });
+  }
+  
 
   // ==========================================================================
   // APPROVE / REJECT / SIGN OFF
   // ==========================================================================
-  function submitDecision(request, action) {
+  function submitDecision(request, action, comment, file) {
     if (state.blacklistedUids.has(request.uid)) return; // guard double-submit
     state.blacklistedUids.add(request.uid);
 
-    const commentEl = document.getElementById('comment-input');
-    const comment = commentEl ? commentEl.value : '';
-    const pendingFile = hasPendingAttachment(request.uid) ? state.pendingAttachment.file : null;
+    comment = comment || '';
+    const pendingFile = file || null;
 
-    // Paint the modal first, then do the heavy work on the next frame.
-    showSavingModal(action, request);
-    requestAnimationFrame(function () {
-      setTimeout(function () {
-        applyOptimisticDecision(request, action);
+    // Kept until the server confirms; restored into the modal if the save fails.
+    state.draftByUid[request.uid] = { comment: comment, file: pendingFile };
 
-        if (pendingFile) {
-          const reader = new FileReader();
-          reader.onload = function () {
-            const base64 = String(reader.result).split(',')[1] || '';
-            proceedWithDecision(request, action, comment, { name: pendingFile.name, mimeType: pendingFile.type || 'application/octet-stream', base64: base64 });
-          };
-          reader.onerror = function () { proceedWithDecision(request, action, comment, null); };
-          reader.readAsDataURL(pendingFile);
-        } else {
-          proceedWithDecision(request, action, comment, null);
-        }
-      }, 0);
-    });
+    // Instant, truthful feedback: the card leaves the list, the chip says "Saving…".
+    applyOptimisticDecision(request, action);
+
+    // Pop-up appears at once; it is withdrawn with an error toast if the server later refuses the save.
+    showConfirmModal([{ request: request, action: action }], true);
+
+    if (pendingFile) {
+      const reader = new FileReader();
+      reader.onload = function () {
+        const base64 = String(reader.result).split(',')[1] || '';
+        proceedWithDecision(request, action, comment, {
+          name: pendingFile.name, mimeType: pendingFile.type || 'application/octet-stream', base64: base64
+        });
+      };
+      reader.onerror = function () {
+        // Never silently drop a file the user chose.
+        rollbackDecision({ request: request, action: action, comment: comment },
+          { message: 'The attached file could not be read.' }, false);
+      };
+      reader.readAsDataURL(pendingFile);
+    } else {
+      proceedWithDecision(request, action, comment, null);
+    }
   }
 
-   // ---- Durable batched submit ---------------------------------------------
+   // ==========================================================================
+  // DECISION CONFIRMATION MODAL
+  // ==========================================================================
+  const decisionModal = { request: null, action: null, file: null, lastFocus: null, bound: false };
+
+  function attachmentAllowedFor(r, action) {
+    const src = (r.AppSource || '').toString().trim().toUpperCase();
+    const allowed = ATTACHMENT_RULES[src];
+    return !!allowed && allowed.indexOf(action) !== -1;
+  }
+
+  function formatBytes(n) {
+    return n < 1024 * 1024 ? Math.max(1, Math.round(n / 1024)) + ' KB' : (n / 1024 / 1024).toFixed(1) + ' MB';
+  }
+
+    function requestSupportsAttachment(r) {
+    return !!ATTACHMENT_RULES[(r.AppSource || '').toString().trim().toUpperCase()];
+  }
+
+  function openDecisionModal(request) {
+    if (viewAsLocked_()) { showToast('info', 'Read-only view. Exit \u201cView as\u201d to approve or reject.'); return; }
+    if (state.blacklistedUids.has(request.uid)) { showToast('info', 'This request is already being saved.'); return; }
+    bindDecisionModal();
+
+    const signOffOnly = isXclb(request);   // Exit Clearance: Sign Off is the only option
+
+    decisionModal.request = request;
+    decisionModal.file = null;
+    decisionModal.lastFocus = document.activeElement;
+
+    document.getElementById('decision-modal-title').textContent =
+      signOffOnly ? 'Sign off on this request?' : 'Approve or reject this request?';
+    document.getElementById('decision-modal-sub').textContent =
+      (state.viewAs ? 'On behalf of ' + (state.viewAs.name || state.viewAs.email) + ' · ' : '') +
+      request.RequestID + ' · ' + (request.Title || '');
+    const iconEl = document.getElementById('decision-modal-icon');
+    iconEl.className = 'decision-modal-icon tone-signoff';
+    iconEl.innerHTML = signOffOnly ? checkIconSvg() : alertIconSvg();
+
+    const signoffBtn = document.getElementById('decision-signoff');
+    const approveBtn = document.getElementById('decision-approve');
+    const rejectBtn  = document.getElementById('decision-reject');
+    signoffBtn.classList.toggle('hidden', !signOffOnly);
+    approveBtn.classList.toggle('hidden', signOffOnly);
+    rejectBtn.classList.toggle('hidden', signOffOnly);
+    [signoffBtn, approveBtn, rejectBtn].forEach(function (b) { b.disabled = false; });
+
+    const ta = document.getElementById('decision-comment');
+    const draft = state.draftByUid[request.uid];
+    ta.value = draft ? draft.comment : '';
+    ta.classList.remove('invalid');
+    document.getElementById('decision-comment-counter').textContent = ta.value.length + '/500';
+    document.getElementById('decision-comment-error').classList.add('hidden');
+    document.getElementById('decision-comment-hint').textContent =
+      (!signOffOnly && REQUIRE_COMMENT_ON_REJECT) ? '(optional · required to reject)' : '(optional)';
+
+    const attachSection = document.getElementById('decision-attach-section');
+    if (requestSupportsAttachment(request)) {
+      attachSection.classList.remove('hidden');
+      document.getElementById('decision-file-pick-icon').innerHTML = paperclipIconSvg();
+      if (draft && draft.file) decisionModal.file = draft.file;
+      if (hasPendingAttachment(request.uid)) decisionModal.file = state.pendingAttachment.file;
+      renderDecisionFile();
+    } else {
+      attachSection.classList.add('hidden');
+    }
+
+    document.getElementById('decision-modal').classList.remove('hidden');
+    syncDecisionModalViewport();
+    setTimeout(function () { ta.focus(); }, 30);
+  }
+
+  // Keeps the modal centered in the *visible* area: shrinks and shifts with the on-screen keyboard.
+  function syncDecisionModalViewport() {
+    const modal = document.getElementById('decision-modal');
+    const vv = window.visualViewport;
+    if (!modal || modal.classList.contains('hidden') || !vv) return;
+    modal.style.top = vv.offsetTop + 'px';
+    modal.style.height = vv.height + 'px';
+    modal.style.bottom = 'auto';
+  }
+
+  function closeDecisionModal(restoreFocus) {
+    if (restoreFocus !== false && decisionModal.request) {
+      const typed = (document.getElementById('decision-comment').value || '').trim();
+      if (typed || decisionModal.file) state.draftByUid[decisionModal.request.uid] = { comment: typed, file: decisionModal.file };
+      else delete state.draftByUid[decisionModal.request.uid];
+    }
+    const dm = document.getElementById('decision-modal');
+    dm.classList.add('hidden');
+    dm.style.top = ''; dm.style.height = ''; dm.style.bottom = '';
+    const f = decisionModal.lastFocus;
+    decisionModal.request = null;
+    decisionModal.action = null;
+    decisionModal.file = null;
+    if (restoreFocus !== false && f && f.focus) { try { f.focus(); } catch (e) {} }
+  }
+
+  function renderDecisionFile() {
+    const chosen = document.getElementById('decision-file-chosen');
+    const pick = document.getElementById('decision-file-pick');
+    document.getElementById('decision-file-error').classList.add('hidden');
+    if (decisionModal.file) {
+      document.getElementById('decision-file-name').textContent =
+        decisionModal.file.name + ' (' + formatBytes(decisionModal.file.size) + ')';
+      chosen.classList.remove('hidden');
+      pick.classList.add('hidden');
+    } else {
+      chosen.classList.add('hidden');
+      pick.classList.remove('hidden');
+    }
+  }
+
+  function showDecisionFileError(msg) {
+    const errEl = document.getElementById('decision-file-error');
+    errEl.textContent = msg;
+    errEl.classList.remove('hidden');
+  }
+
+  function confirmDecisionModal(action) {
+    const request = decisionModal.request;
+    if (!request || !action) return;
+
+    const ta = document.getElementById('decision-comment');
+    const comment = ta.value.trim();
+
+    if (action === 'Rejected' && REQUIRE_COMMENT_ON_REJECT && !comment) {
+      ta.classList.add('invalid');
+      const err = document.getElementById('decision-comment-error');
+      err.textContent = 'Please add a comment explaining the rejection.';
+      err.classList.remove('hidden');
+      ta.focus();
+      return;
+    }
+
+    const file = attachmentAllowedFor(request, action) ? decisionModal.file : null;
+    ['decision-signoff', 'decision-approve', 'decision-reject'].forEach(function (id) {
+      document.getElementById(id).disabled = true;
+    });
+
+    closeDecisionModal(false);
+    submitDecision(request, action, comment, file);
+  }
+
+  function bindDecisionModal() {
+    if (decisionModal.bound) return;
+    decisionModal.bound = true;
+
+    const modal = document.getElementById('decision-modal');
+    const ta = document.getElementById('decision-comment');
+    const fileInput = document.getElementById('decision-file-input');
+
+    document.getElementById('decision-modal-close').addEventListener('click', function () { closeDecisionModal(); });
+    document.getElementById('decision-cancel').addEventListener('click', function () { closeDecisionModal(); });
+    document.getElementById('decision-approve').addEventListener('click', function () { confirmDecisionModal('Approved'); });
+    document.getElementById('decision-reject').addEventListener('click', function () { confirmDecisionModal('Rejected'); });
+    document.getElementById('decision-signoff').addEventListener('click', function () { confirmDecisionModal('Approved'); });
+
+    ta.addEventListener('input', function () {
+      document.getElementById('decision-comment-counter').textContent = ta.value.length + '/500';
+      if (ta.value.trim()) {
+        ta.classList.remove('invalid');
+        document.getElementById('decision-comment-error').classList.add('hidden');
+      }
+    });
+
+    document.getElementById('decision-file-pick').addEventListener('click', function () {
+      fileInput.value = '';
+      fileInput.click();
+    });
+
+    fileInput.addEventListener('change', function () {
+      const f = fileInput.files && fileInput.files[0];
+      if (!f) return;
+      if (!DECISION_ALLOWED_FILE_RE.test(f.name)) { showDecisionFileError('Only images and PDF files are allowed.'); return; }
+      if (f.size > DECISION_MAX_FILE_BYTES) { showDecisionFileError('File is too large (max ' + formatBytes(DECISION_MAX_FILE_BYTES) + ').'); return; }
+      decisionModal.file = f;
+      renderDecisionFile();
+    });
+
+    document.getElementById('decision-file-remove').addEventListener('click', function () {
+      decisionModal.file = null;
+      if (decisionModal.request && hasPendingAttachment(decisionModal.request.uid)) clearPendingAttachment(decisionModal.request);
+      fileInput.value = '';
+      renderDecisionFile();
+    });
+
+    document.addEventListener('keydown', function (e) {
+      if (modal.classList.contains('hidden')) return;
+      if (e.key === 'Escape') { e.preventDefault(); closeDecisionModal(); return; }
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        // Shortcut only for Sign Off; Approve vs Reject must be a deliberate click.
+        if (decisionModal.request && isXclb(decisionModal.request)) confirmDecisionModal('Approved');
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusables = Array.from(modal.querySelectorAll('button, textarea, input:not([type=file])'))
+          .filter(function (n) { return !n.disabled && n.offsetParent !== null; });
+        if (!focusables.length) return;
+        const first = focusables[0], last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      }
+    });
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', syncDecisionModalViewport);
+      window.visualViewport.addEventListener('scroll', syncDecisionModalViewport);
+    }
+    // Backdrop clicks deliberately don't close it, so a typed comment isn't lost by accident.
+  }
+
+  // ---- Durable batched submit ---------------------------------------------
   const DECISION_FLUSH_DELAY_MS = 0;     
   const DECISION_MAX_ATTEMPTS = 3;
 
@@ -1251,6 +1663,9 @@
     const nextUid = wasSelected ? pickNextPendingUid(request.uid) : null;
 
     removeDecidedCard(request.uid);
+    const prevFilter = state.activeFilter;
+    buildFilterPills();                                   // pending-only counts
+    if (state.activeFilter !== prevFilter) applyFilters(); // that category just emptied → back to "All"
     recomputeNotifBadgeFromState();
 
     if (wasSelected) {
@@ -1258,6 +1673,7 @@
         if (isMobileView()) closeDetail(); else selectItem(nextUid);
       } else {
         el.actionDock.innerHTML = buildActionDockHtml(request);
+        ensureActionRequiredCard(request);
         const pillHost = document.querySelector('.detail-status-pill');
         if (pillHost) pillHost.outerHTML = statusPillHtml(action, 'detail-status-pill');
       }
@@ -1266,7 +1682,7 @@
 
   function proceedWithDecision(request, action, comment, attachmentData) {
     state.decisionQueue.push({ request: request, action: action, comment: comment, attachmentData: attachmentData });
-    updateSavingBadge();
+    refreshSaveStatus();
     scheduleDecisionFlush();
   }
 
@@ -1284,7 +1700,7 @@
 
   function sendDecisionBatch(batch, attempt) {
     if (attempt === 1) state.decisionInFlight += batch.length;
-    updateSavingBadge();
+    refreshSaveStatus();
 
     const payload = batch.map(function (item) {
       return {
@@ -1300,66 +1716,82 @@
       .withSuccessHandler(function (results) {
         state.decisionInFlight -= batch.length;
         onDecisionBatchSaved(batch, results || []);
-        updateSavingBadge();
       })
       .withFailureHandler(function (err) {
-        // Retrying is safe: the server de-duplicates by decision key.
+        // Retrying is safe: the server is idempotent per decision (status guard + outbox key).
         if (attempt < DECISION_MAX_ATTEMPTS) {
+          setSaveStatus('saving', 'Connection issue \u2014 retrying (' + attempt + '/' + (DECISION_MAX_ATTEMPTS - 1) + ')\u2026');
           setTimeout(function () { sendDecisionBatch(batch, attempt + 1); }, 800 * attempt);
           return;
         }
         state.decisionInFlight -= batch.length;
-        batch.forEach(function (item) { rollbackDecision(item, err); });
-        updateSavingBadge();
+        batch.forEach(function (item) { rollbackDecision(item, err, true); });
+        if (!pendingSaveCount()) setSaveStatus('error', 'Not saved \u2014 returned to your list');
       })
-      .submitDecisionsBatch(payload, state.sessionToken);
+      .submitDecisionsBatch(payload, state.sessionToken, viewAsEmail_());
   }
 
   function onDecisionBatchSaved(batch, results) {
     const jobKeys = [];
+    let saved = 0, failed = 0;
     const savedItems = [];
 
     batch.forEach(function (item, i) {
       const res = results[i];
       if (res && res.ok) {
+        saved++;
         savedItems.push(item);
+        delete state.draftByUid[item.request.uid];
         if (res.jobKey) jobKeys.push(res.jobKey);
+        if (res.attachmentError) {
+          showToast('error', item.request.RequestID + ' was saved, but its attachment did not upload: ' + res.attachmentError);
+        }
       } else {
-        rollbackDecision(item, { message: (res && res.error) || 'No response from server' });
+        failed++;
+        rollbackDecision(item, { message: (res && res.error) || 'No response from server' }, false);
       }
     });
 
-    // Confirmation modal is now shown by the processing-modal timer.
+    if (pendingSaveCount() === 0) {
+      if (saved && !failed) setSaveStatus('saved', saved === 1 ? 'Decision saved' : saved + ' decisions saved');
+      else if (saved && failed) setSaveStatus('saved', saved + ' saved \u00b7 ' + failed + ' returned to your list');
+      else setSaveStatus('error', 'Not saved \u2014 returned to your list');
+    } else {
+      refreshSaveStatus();
+    }
+
+    // Pop-up confirmation: shown only AFTER the server has acknowledged the save.
+    if (savedItems.length) markConfirmRecorded(savedItems);
 
     if (!jobKeys.length) return;
 
-    // Non-critical: finish audit + staging now. If this call is lost (tab closed),
-    // the 1-minute sweeper completes the same jobs on the server.
+    // Non-critical: finish audit + staging now. If lost (tab closed), sweepOutbox() completes them.
     google.script.run
       .withSuccessHandler(function (out) {
         out = out || {};
         Object.keys(out).forEach(function (k) {
-          if (out[k] && out[k].audit && out[k].audit.ok === false) {
-            console.warn('Audit write pending retry: ' + out[k].audit.error);
+          if (out[k] && out[k].audit && out[k].audit.ok === false) console.warn('Audit write pending retry: ' + out[k].audit.error);
+          if (out[k] && out[k].sync && out[k].sync.ok === false) {
+            console.warn('Destination app sync pending retry: ' + out[k].sync.error);
+            showToast('error', 'Saved, but the update to the destination AppSheet app failed and will be retried: ' + String(out[k].sync.error).substring(0, 160));
           }
         });
         const sel = state.requests.find(function (x) { return x.uid === state.selectedUid; });
-        if (sel && batch.some(function (b) { return b.request.RequestID === sel.RequestID; })) {
-          loadAuditTrail(sel.RequestID);
-        }
+        if (sel && batch.some(function (b) { return b.request.RequestID === sel.RequestID; })) loadAuditTrail(sel.RequestID);
       })
       .withFailureHandler(function () { /* sweeper will finish these */ })
       .processOutboxJobs(jobKeys, state.sessionToken);
   }
 
-  // ---- Action confirmation modal (replaces the success toast) ----------------
-  const CONFIRM_MODAL_MS = 3500; // keep in sync with confirmTimer in Styles.html
+  // ---- Decision-recorded confirmation pop-up (server-acknowledged saves only) ----
+  const CONFIRM_MODAL_MS = 3500; // keep in sync with the confirmTimer animation in Styles.html
   let confirmModalTimeout = null;
   let confirmModalBound = false;
+  let confirmModalUid = null;   // request the pop-up is currently about (so a failed save can withdraw it)
 
-  function showConfirmModal(items) {
+  function showConfirmModal(items, pending) {
     const modal = document.getElementById('confirm-modal');
-    if (!modal) return;
+    if (!modal || !items || !items.length) return;
 
     if (!confirmModalBound) {
       confirmModalBound = true;
@@ -1371,23 +1803,19 @@
       });
     }
 
-    const first = items[0];
-    const single = items.length === 1;
-    const rejected = single && first.action === 'Rejected';
+    confirmModalUid = items.length === 1 ? items[0].request.uid : null;
 
-    let title;
-    title = 'Your response has been recorded';
-
-    document.getElementById('confirm-modal-title').textContent = title;
-    const iconEl = document.getElementById('confirm-modal-icon');
-    iconEl.innerHTML = checkIconSvg();
-    iconEl.classList.remove('is-rejected');
+    document.getElementById('confirm-modal-title').textContent =
+      items.length === 1 ? 'Your response has been recorded' : 'Your responses have been recorded';
+    document.getElementById('confirm-modal-sub').style.display = 'none';
+    const icon = document.getElementById('confirm-modal-icon');
+    icon.innerHTML = checkIconSvg();
+    icon.classList.remove('is-rejected');
 
     modal.classList.remove('hidden');
     const card = modal.querySelector('.confirm-modal-card');
     if (card) card.focus();
 
-    // Restart the auto-close countdown bar + timer.
     const bar = document.getElementById('confirm-modal-timer-bar');
     if (bar) {
       bar.style.animationDuration = (CONFIRM_MODAL_MS / 1000) + 's';
@@ -1397,74 +1825,67 @@
     confirmModalTimeout = setTimeout(hideConfirmModal, CONFIRM_MODAL_MS);
   }
 
+  // Server acknowledged: flip the visible pop-up's sub-line to "recorded" (never re-opens a closed one).
+  function markConfirmRecorded(items) {
+    const modal = document.getElementById('confirm-modal');
+    if (!modal || modal.classList.contains('hidden') || !items || !items.length) return;
+    if (items.length === 1 && confirmModalUid && items[0].request.uid !== confirmModalUid) return;
+    const subEl = document.getElementById('confirm-modal-sub');
+    subEl.textContent = subEl.textContent.replace('recording your response\u2026', 'your response has been recorded');
+  }
+
   function hideConfirmModal() {
     clearTimeout(confirmModalTimeout);
     const modal = document.getElementById('confirm-modal');
     if (modal) modal.classList.add('hidden');
   }
 
-  function rollbackDecision(item, err) {
+  // uncertain = true when the network failed and we cannot know whether the server applied it.
+
+  function rollbackDecision(item, err, uncertain) {
     const uid = item.request.uid;
-    // The confirmation now appears on a timer, so cancel it if this save failed.
-    pendingConfirmItems = pendingConfirmItems.filter(function (p) { return p.request.uid !== uid; });
-    if (!pendingConfirmItems.length) {
-      clearTimeout(savingModalTimeout);
-      const sm = document.getElementById('saving-modal');
-      if (sm) sm.classList.add('hidden');
-      hideConfirmModal();
-    }
+    if (confirmModalUid === uid) hideConfirmModal();   // the save did not happen: withdraw the success pop-up
     const live = state.requests.find(function (x) { return x.uid === uid; }) || item.request;
     live.Status = 'Pending';
     if (state.requests.indexOf(live) === -1) state.requests.push(live);
     delete state.lockedStatusByUid[uid];
     state.blacklistedUids.delete(uid);
+    // state.draftByUid[uid] is intentionally kept: reopening the dialog restores the comment/file.
+
+    buildFilterPills();
     applyFilters();
     if (state.selectedUid === uid) renderDetail(live);
-    showToast('error', 'Could not save ' + item.request.RequestID + ' — it was returned to your list: ' +
-      ((err && err.message) || err));
+
+    const reason = (err && err.message) || String(err);
+    showToast('error', uncertain
+      ? 'Couldn\u2019t confirm ' + item.request.RequestID + ' \u2014 it was returned to your list (your comment was kept). Checking its latest status\u2026'
+      : 'Couldn\u2019t save ' + item.request.RequestID + ': ' + reason + ' \u2014 it was returned to your list (your comment was kept).');
+
+    // If the server DID apply it, this refresh removes it again instead of leaving a duplicate to act on.
+    if (uncertain) loadApprovalData({ forceRefresh: true, silent: true });
   }
 
-  // Small "Saving…" badge so users know not to close the tab yet.
-    // Blocking modal: stays up until every queued/in-flight decision is acknowledged.
-  const SAVING_MODAL_MS = 3500;
-  let savingModalTimeout = null;
-  let savingModalExpired = false;
-  let pendingConfirmItems = [];
+  // ---- Save status chip (non-blocking; driven by real server acknowledgement) ----
+  const saveTracker = { hideTimer: null };
 
-  function showSavingModal(action, request) {
-    const modal = document.getElementById('saving-modal');
-    if (!modal) return;
-    document.getElementById('saving-modal-title').textContent =
-      action === 'Rejected' ? 'Processing your rejection…'
-      : (request && isXclb(request) ? 'Processing your sign-off…' : 'Processing your approval…');
-    document.getElementById('saving-modal-sub').textContent = 'Please wait while we update your request.';
-    savingModalExpired = false;
-    modal.classList.remove('hidden');
-    const card = modal.querySelector('.saving-modal-card');
-    if (card) card.focus();
-
-    // Processing modal only stays up for 2 seconds.
-    clearTimeout(savingModalTimeout);
-    pendingConfirmItems.push({ action: action, request: request });
-    savingModalTimeout = setTimeout(function () {
-      savingModalExpired = true;
-      modal.classList.add('hidden');
-      // Swap straight into the confirmation modal, no gap.
-      const items = pendingConfirmItems;
-      pendingConfirmItems = [];
-      if (items.length) showConfirmModal(items);
-    }, SAVING_MODAL_MS);
-  }
-
-  function updateSavingBadge() {
-    const modal = document.getElementById('saving-modal');
-    if (!modal) return;
-    const pending = state.decisionQueue.length + state.decisionInFlight;
-    if (pending > 1) {
-      document.getElementById('saving-modal-title').textContent = 'Processing ' + pending + ' decisions…';
+  function setSaveStatus(kind, text) {
+    if (!el.saveStatus) return;
+    clearTimeout(saveTracker.hideTimer);
+    el.saveStatus.className = 'save-status is-' + kind;       // also clears 'hidden'
+    el.saveStatusIcon.innerHTML =
+      kind === 'saving' ? '<span class="save-spinner"></span>' : (kind === 'error' ? xIconSvg() : checkIconSvg());
+    el.saveStatusText.textContent = text;
+    if (kind !== 'saving') {
+      saveTracker.hideTimer = setTimeout(function () { el.saveStatus.classList.add('hidden'); },
+        kind === 'error' ? 6000 : 2400);
     }
-    // Visibility is controlled only by the 2-second timer in showSavingModal.
-    if (savingModalExpired) modal.classList.add('hidden');
+  }
+
+  function pendingSaveCount() { return state.decisionQueue.length + state.decisionInFlight; }
+
+  function refreshSaveStatus() {
+    const n = pendingSaveCount();
+    if (n > 0) setSaveStatus('saving', n === 1 ? 'Saving your decision\u2026' : 'Saving ' + n + ' decisions\u2026');
   }
 
   // ---- Post-decision helpers ---------------------------------------------
@@ -1486,20 +1907,161 @@
     updatePager();
   }
 
-  function handleDecisionFailure(request, err) {
-    state.blacklistedUids.delete(request.uid);
-    if (state.selectedUid === request.uid) {
-      el.actionDock.innerHTML = buildActionDockHtml(request);
-      bindActionDockEvents(request);
+
+  // ==========================================================================
+  // VIEW AS (support / testing) — read-only impersonation
+  // state.viewAs is the single source of truth. It is sent to the server as the
+  // optional last argument of fetchApprovalData / fetchNotifications. The server
+  // re-checks the allow-list on every call; write calls never receive it.
+  // ==========================================================================
+  const VIEW_AS_EMAIL_RE = /^[^\s@"'\\<>,;]+@[^\s@"'\\<>,;]+\.[^\s@"'\\<>,;]+$/;
+
+  function viewAsEmail_() { return state.viewAs ? state.viewAs.email : ''; }
+  function viewAsLocked_() { return !!state.viewAs && state.viewAsReadOnly; }
+  function effectiveUserName_() {
+    if (state.viewAs) return state.viewAs.name || state.viewAs.email;
+    return state.user && state.user.name;
+  }
+  function normalizeEmail_(s) { return (s || '').toString().trim().toLowerCase(); }
+
+  function initViewAs() {
+    google.script.run
+      .withSuccessHandler(function (res) {
+        if (!res || !res.allowed) return;            // not permitted: button stays hidden
+        state.viewAsAllowed = true;
+        state.viewAsReadOnly = !!res.readOnly;
+        el.viewAsHint.textContent = state.viewAsReadOnly
+          ? 'Shows the requests assigned to this person. Read-only: you can\u2019t approve or reject for them.'
+          : 'Shows the requests assigned to this person. You can approve or reject for them; it is recorded as \u201cyou, on behalf of them\u201d.';
+        state.viewAsTargets = res.targets || [];
+        el.viewAsList.innerHTML = state.viewAsTargets.map(function (t) {
+          return '<option value="' + escapeHtml(t.email) + '">' + escapeHtml((t.name || '') + (t.role ? ' \u2014 ' + t.role : '')) + '</option>';
+        }).join('');
+        el.viewAsWrap.classList.remove('hidden');
+      })
+      .withFailureHandler(function () {})            // feature simply stays hidden
+      .getViewAsOptions(state.sessionToken);
+  }
+
+  function bindViewAs() {
+    if (!el.viewAsBtn) return;
+    el.viewAsBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      toggleViewAsPopover(el.viewAsPopover.classList.contains('hidden'));
+    });
+    el.viewAsCancel.addEventListener('click', function () { toggleViewAsPopover(false); });
+    el.viewAsExit.addEventListener('click', exitViewAs);
+    el.viewAsInput.addEventListener('input', function () { setViewAsError_(''); });
+    el.viewAsForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      const email = normalizeEmail_(el.viewAsInput.value);
+      if (!email || email.length > 254 || !VIEW_AS_EMAIL_RE.test(email)) { setViewAsError_('Enter a valid email address.'); return; }
+      if (state.user && email === normalizeEmail_(state.user.email)) {
+        toggleViewAsPopover(false);
+        if (state.viewAs) exitViewAs(); else showToast('info', 'That is your own account.');
+        return;
+      }
+      const t = state.viewAsTargets.find(function (x) { return x.email === email; });
+      toggleViewAsPopover(false);
+      enterViewAs(email, (t && t.name) || '');
+    });
+    // Capture phase, so it still closes when another handler stops propagation.
+    document.addEventListener('click', function (e) {
+      if (el.viewAsPopover.classList.contains('hidden')) return;
+      if (!el.viewAsPopover.contains(e.target) && !el.viewAsBtn.contains(e.target)) toggleViewAsPopover(false);
+    }, true);
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && !el.viewAsPopover.classList.contains('hidden')) { toggleViewAsPopover(false); el.viewAsBtn.focus(); }
+    });
+  }
+
+  function toggleViewAsPopover(show) {
+    el.viewAsPopover.classList.toggle('hidden', !show);
+    el.viewAsBtn.setAttribute('aria-expanded', show ? 'true' : 'false');
+    if (show) {
+      el.notifPopover.classList.add('hidden');
+      el.linksPopover.classList.add('hidden');
+      toggleProfileMenu(false);
+      setViewAsError_('');
+      el.viewAsInput.value = state.viewAs ? state.viewAs.email : '';
+      setTimeout(function () { el.viewAsInput.focus(); el.viewAsInput.select(); }, 0);
     }
-    showToast('error', 'Action failed — please try again: ' + (err && err.message ? err.message : err));
+  }
+
+  function setViewAsError_(msg) {
+    el.viewAsError.textContent = msg || '';
+    el.viewAsError.classList.toggle('hidden', !msg);
+  }
+
+  // Drops everything that belongs to the previous identity before a new fetch.
+  function resetForIdentityChange_() {
+    state.requests = [];
+    state.filteredRequests = [];
+    state.selectedUid = null;
+    state.activeFilter = 'All';
+    state.searchQuery = '';
+    state.lastRenderedSignature = null;
+    state.lastNotifIds = new Set();
+    state.sidebarLoaded = false;
+    if (el.sidebarSearchInput) el.sidebarSearchInput.value = '';
+    performCloseDetail();
+    renderSidebarSkeleton();
+  }
+
+  function applyViewAsUi_() {
+    const on = !!state.viewAs;
+    el.viewAsBanner.classList.toggle('hidden', !on);
+    el.appShell.classList.toggle('viewing-as', on);
+    el.viewAsBtn.classList.toggle('is-active', on);
+    if (on) {
+      el.viewAsBannerName.textContent = state.viewAs.name || state.viewAs.email;
+      el.viewAsBannerEmail.textContent = state.viewAs.name ? '<' + state.viewAs.email + '>' : '';
+      el.viewAsBannerMode.textContent = state.viewAsReadOnly ? 'Read-only' : 'Acting on behalf';
+    }
+    document.title = on ? 'Viewing as ' + (state.viewAs.name || state.viewAs.email) : document.title.replace(/^Viewing as .*$/, 'Approval Dashboard');
+  }
+
+  function clearViewAsUi_() {
+    state.viewAs = null; state.viewAsAllowed = false; state.viewAsTargets = [];
+    if (el.viewAsBanner) { el.viewAsBanner.classList.add('hidden'); el.viewAsWrap.classList.add('hidden'); toggleViewAsPopover(false); }
+    el.appShell.classList.remove('viewing-as');
+  }
+
+  function enterViewAs(email, name) {
+    if (state.decisionQueue.length || state.decisionInFlight) { showToast('info', 'Wait for pending saves to finish, then switch user.'); return; }
+    const previous = state.viewAs;
+    state.viewAs = { email: email, name: name };
+    resetForIdentityChange_();
+    applyViewAsUi_();
+    loadApprovalData({
+      initial: true, forceRefresh: true,
+      onError: function (msg) {                       // e.g. not permitted: go back to the real session
+        state.viewAs = previous;
+        resetForIdentityChange_();
+        applyViewAsUi_();
+        loadApprovalData({ initial: true, forceRefresh: true });
+        showToast('error', 'Could not view as ' + email + ': ' + msg);
+      }
+    });
+    checkNotifications();
+  }
+
+  function exitViewAs() {
+    if (!state.viewAs) return;
+    if (state.decisionQueue.length || state.decisionInFlight) { showToast('info', 'Wait for pending saves to finish, then exit.'); return; }
+    state.viewAs = null;
+    resetForIdentityChange_();
+    applyViewAsUi_();
+    loadApprovalData({ initial: true, forceRefresh: true });
+    checkNotifications();
+    showToast('info', 'Back to your own requests.');
   }
 
   // ==========================================================================
   // NOTIFICATIONS
   // ==========================================================================
   function checkNotifications() {
-    google.script.run.withSuccessHandler(renderNotifications).withFailureHandler(function () {}).fetchNotifications(state.sessionToken);
+    google.script.run.withSuccessHandler(renderNotifications).withFailureHandler(function () {}).fetchNotifications(state.sessionToken, viewAsEmail_());
   }
 
   // Same rule as fetchNotifications() in Code.gs: created in the last 24h, or still Pending (max 20).
@@ -1530,7 +2092,7 @@
           '<div class="popover-item-header ' + hs.cls + '">' + hs.label + '</div>' +
           '<div class="popover-item-sub">' +
             '<span class="popover-sub-text">' + escapeHtml(r.Title) + ' • ' + escapeHtml(r.RequesterName) + '</span>' +
-            '<span class="popover-sub-time">' + relativeTime(r.CreatedAt) + '</span>' +
+            '<span class="popover-sub-time">' + relativeTimeDays(r.CreatedAt) + '</span>' +
           '</div>' +
         '</div>'
       );
@@ -1581,6 +2143,7 @@
     if (state.pollHandle) { clearInterval(state.pollHandle); state.pollHandle = null; }
     state.user = null;
     state.sessionToken = null;
+    clearViewAsUi_();
     state.requests = [];
     state.filteredRequests = [];
     state.selectedUid = null;
@@ -1630,7 +2193,20 @@
     el.syncBtn.addEventListener('click', function () {
       if (el.syncBtn.classList.contains('syncing')) return;
       el.syncBtn.classList.add('syncing');
-      loadApprovalData({ forceRefresh: true, onDone: function () { el.syncBtn.classList.remove('syncing'); } });
+      if (state.viewAs) {   // read-only: just refresh the impersonated queue, never trigger the e-sign sync
+        loadApprovalData({ forceRefresh: true, onDone: function () { el.syncBtn.classList.remove('syncing'); } });
+        return;
+      }
+      let syncPending = 2;
+      const syncDone = function () { if (--syncPending === 0) el.syncBtn.classList.remove('syncing'); };
+      loadApprovalData({ forceRefresh: true, onDone: syncDone });
+      google.script.run
+        .withSuccessHandler(function (res) {
+          if (res && res.ran) loadApprovalData({ forceRefresh: true, silent: true });
+          syncDone();
+        })
+        .withFailureHandler(function () { syncDone(); })
+        .syncEsignNow(state.sessionToken);
     });
 
     el.notifBtn.addEventListener('click', function (e) {
@@ -1669,6 +2245,27 @@
       if (isMobileView() && el.appBody.classList.contains('show-detail')) {
         performCloseDetail();
       }
+    });
+
+    // Refresh when the tab becomes visible again / network returns.
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible' && state.user &&
+          Date.now() - state.lastSyncedAt > POLL_INTERVAL_MS) {
+        loadApprovalData({ silent: true, forceRefresh: true });
+      }
+    });
+    window.addEventListener('online', function () { if (state.user) loadApprovalData({ silent: true, forceRefresh: true }); });
+    window.addEventListener('offline', updateConnBanner);
+    if (el.connBannerRetry) el.connBannerRetry.addEventListener('click', function () { loadApprovalData({ forceRefresh: true }); });
+
+    // Up / Down arrows move through the queue. Never submits anything.
+    document.addEventListener('keydown', function (e) {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target;
+      if (t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable)) return;
+      if (!document.getElementById('decision-modal').classList.contains('hidden')) return;
+      if (e.key === 'ArrowDown') { e.preventDefault(); goToNextRequest(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); goToPreviousRequest(); }
     });
   }
 
@@ -1733,11 +2330,12 @@
   function displayAppSource(source) {
     const s = (source || '').toString().trim().toUpperCase();
     if (XC_LABEL_APP_SOURCES.indexOf(s) !== -1) return 'XC';
+    if (s === 'ESIGN') return 'E-Signature';
     return source || 'General';
   }
 
    function canAttachFile(r) {
-    return (r.AppSource || '').toString().trim().toUpperCase() === 'XCLB';
+    return !viewAsLocked_() && (r.AppSource || '').toString().trim().toUpperCase() === 'XCLB';
   }
   function moduleLabelFor(appSource) {
     const key = (appSource || '').toString().trim().toUpperCase();
@@ -1828,11 +2426,37 @@
     return new Date(iso).toLocaleDateString();
   }
 
+    // Like relativeTime(), but never falls back to a date: 17d ago, 120d ago, etc.
+  function relativeTimeDays(iso) {
+    if (!iso) return '—';
+    const then = new Date(iso).getTime();
+    if (isNaN(then)) return '—';
+    const mins = Math.floor((Date.now() - then) / 60000);
+    if (mins < 1) return 'just now';
+    if (mins < 60) return mins + 'm ago';
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return hrs + 'h ago';
+    return Math.floor(hrs / 24) + 'd ago';
+  }
+
   function escapeHtml(str) {
     return String(str == null ? '' : str)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
   function escapeAttr(str) { return escapeHtml(str); }
+
+  // Only http(s) URLs may reach an href/src. Anything else (javascript:, data:, …) becomes '#'.
+  function safeUrl(u) {
+    try {
+      const p = new URL(String(u || ''), window.location.href);
+      return (p.protocol === 'https:' || p.protocol === 'http:') ? p.href : '';
+    } catch (e) { return ''; }
+  }
+  function hrefAttr(u) { return escapeAttr(safeUrl(u) || '#'); }
+
+  function catChipHtml(label) {
+    return '<span class="cat-chip ' + categoryClass(label) + '">' + escapeHtml(label) + '</span>';
+  }
 
   // ==========================================================================
   // ICONS — plain inline SVG; size/color are controlled by the CSS of each
@@ -1852,6 +2476,7 @@
   function plusIconSvg() { return svgIcon('<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'); }
   function clockIconSvg() { return svgIcon('<circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V12l3 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>'); }
   function infoIconSvg() { return svgIcon('<circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/><path d="M12 11v5.5M12 7.8v.1" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>'); }
+  function alertIconSvg() { return svgIcon('<circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5v5.5M12 16.5v.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'); }
   function linkArrowIconSvg() { return svgIcon('<path d="M14 3h7v7M21 3l-9 9M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>'); }
   function pdfIconSvg() { return svgIcon('<path d="M14 3v5a1 1 0 0 0 1 1h5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M17 21H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7l5 5v11a2 2 0 0 1-2 2z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>'); }
   function imageIconSvg() { return svgIcon('<rect x="3.5" y="4.5" width="17" height="15" rx="2" stroke="currentColor" stroke-width="1.6"/><circle cx="9" cy="10" r="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M4.5 16.5l4.5-4.5 3 3 3.5-4 4 5.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>'); }
@@ -1865,4 +2490,5 @@
   function commentIconSvgSmall() { return svgIcon('<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8A2.5 2.5 0 0 1 17.5 16H9l-4.5 4v-4H6.5A2.5 2.5 0 0 1 4 13.5v-8z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>'); }
 
 })();
+
 </script>
